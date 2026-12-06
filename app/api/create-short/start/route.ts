@@ -1,9 +1,9 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { requireApiAuth } from "@/lib/auth/session";
-import { detectSpokenLanguageFromText } from "@/lib/create-short/pipeline";
 import {
   CreateShortStartSchema,
   DEFAULT_WIZARD_OPTIONS,
+  detectSpokenLanguageFromText,
 } from "@/lib/create-short/schemas";
 import { checkRateLimit } from "@/lib/security/rate-limit";
 import { sanitizeLogMessage } from "@/lib/security/redaction";

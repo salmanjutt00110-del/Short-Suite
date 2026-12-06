@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { tryCreateAdminSupabaseClient } from "@/lib/supabase/admin";
-import { executeVideoRenderPipeline, type RenderProgressEvent } from "@/lib/render/compositor";
+import type { RenderProgressEvent } from "@/lib/render/compositor";
 import { validateAndResolveRenderManifest } from "@/lib/render/manifest-validator";
 import { RenderPipelineError } from "@/lib/render/media-resolver";
 import { DEFAULT_RENDER_PROFILE } from "@/lib/render/profiles";
@@ -171,6 +171,7 @@ export async function runRenderJobLifecycle(options: {
     while (attempt <= maxRetries) {
       attempt++;
       try {
+        const { executeVideoRenderPipeline } = await import("@/lib/render/compositor");
         const result = await executeVideoRenderPipeline({
           supabase: client,
           userId: options.userId,

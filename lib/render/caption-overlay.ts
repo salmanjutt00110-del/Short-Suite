@@ -1,8 +1,9 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
+import { createRequire } from "node:module";
 import path from "node:path";
-import { createCanvas, GlobalFonts, type SKRSContext2D } from "@napi-rs/canvas";
+import type { SKRSContext2D } from "@napi-rs/canvas";
 import { resolveCaptionStyleSpec } from "@/config/captions";
 import { SHORTSUITE_CANVAS_WIDTH } from "@/lib/captions/manifest";
 import { resolveFfmpegBinary } from "@/lib/render/profiles";
@@ -17,6 +18,18 @@ const BAND_WIDTH = SHORTSUITE_CANVAS_WIDTH; // 1080
 const BAND_HEIGHT = 480;
 
 let fontsRegistered = false;
+type CanvasModule = typeof import("@napi-rs/canvas");
+let cachedCanvasModule: CanvasModule | null = null;
+
+function loadCanvasModule(): CanvasModule {
+  if (!cachedCanvasModule) {
+    const requireFromRoot = createRequire(
+      /*turbopackIgnore: true*/ path.join(process.cwd(), "package.json")
+    );
+    cachedCanvasModule = requireFromRoot("@napi-rs/canvas") as CanvasModule;
+  }
+  return cachedCanvasModule;
+}
 
 export interface RegisteredFontSummary {
   loadedFamilies: string[];
@@ -24,7 +37,7 @@ export interface RegisteredFontSummary {
 }
 
 export function ensureRenderFontsRegistered(): RegisteredFontSummary {
-  const fontsDir = path.resolve(process.cwd(), "assets", "fonts");
+  const fontsDir = path.resolve(/*turbopackIgnore: true*/ process.cwd(), "assets", "fonts");
   const expected: Array<{ file: string; family: string }> = [
     { file: "Montserrat-Black.ttf", family: "ShortSuiteMontserrat" },
     { file: "Inter-Variable.ttf", family: "ShortSuiteInter" },
@@ -42,13 +55,13 @@ export function ensureRenderFontsRegistered(): RegisteredFontSummary {
   const missingFiles: string[] = [];
 
   for (const item of expected) {
-    const full = path.join(fontsDir, item.file);
-    if (!fs.existsSync(full)) {
+    const full = path.join(/*turbopackIgnore: true*/ fontsDir, item.file);
+    if (!fs.existsSync(/*turbopackIgnore: true*/ full)) {
       missingFiles.push(item.file);
       continue;
     }
     if (!fontsRegistered) {
-      GlobalFonts.registerFromPath(full, item.family);
+      loadCanvasModule().GlobalFonts.registerFromPath(full, item.family);
     }
     loadedFamilies.push(item.family);
   }
@@ -429,6 +442,7 @@ export async function renderCaptionAlphaOverlayMov(options: {
   const bandTopPx = resolveSafeBandTopPx(options.settings.positionZone);
   const totalFrames = Math.max(1, Math.ceil(options.totalDurationSeconds * options.fps));
 
+  const { createCanvas } = loadCanvasModule();
   const canvas = createCanvas(BAND_WIDTH, BAND_HEIGHT);
   const ctx = canvas.getContext("2d");
 

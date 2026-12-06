@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { CAPTION_STYLES } from "@/config/captions";
+import type { Json } from "@/types/database";
 import type { CreateShortWizardOptions } from "@/types/shortsuite";
 
 const CAPTION_STYLE_IDS = [
@@ -105,3 +106,25 @@ export const CreateShortApproveSchema = z.object({
     )
     .optional(),
 });
+
+export function parseWizardOptions(raw: Json | null | undefined): CreateShortWizardOptions {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { ...DEFAULT_WIZARD_OPTIONS };
+  }
+  return {
+    ...DEFAULT_WIZARD_OPTIONS,
+    ...(raw as Partial<CreateShortWizardOptions>),
+  };
+}
+
+export function detectSpokenLanguageFromText(topic: string, hintLanguage?: string): string {
+  if (hintLanguage && hintLanguage !== "Auto-detect") return hintLanguage;
+  if (/[\u0900-\u097F]/.test(topic)) return "Hindi";
+  if (/[\u0600-\u06FF]/.test(topic)) {
+    return /[ٹڈڑںےگچپژ]/.test(topic) ? "Urdu" : "Arabic";
+  }
+  if (/[ñáéíóúü¿¡]/i.test(topic)) return "Spanish";
+  if (/[àâçéèêëîïôûù]/i.test(topic)) return "French";
+  if (/[äöüß]/i.test(topic)) return "German";
+  return "English";
+}

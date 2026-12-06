@@ -15,7 +15,10 @@ import {
   getSafeMarginsForZone,
 } from "@/lib/captions/manifest";
 import { buildSrtFromSegments, segmentWordTimingsToCaptions } from "@/lib/captions/segmenter";
-import { DEFAULT_WIZARD_OPTIONS } from "@/lib/create-short/schemas";
+import {
+  detectSpokenLanguageFromText,
+  parseWizardOptions,
+} from "@/lib/create-short/schemas";
 import { matchMediaForScenes } from "@/lib/media/matcher";
 import { persistSelectedSceneAsset } from "@/lib/media/persist";
 import { computeManifestChecksum } from "@/lib/render/manifest-validator";
@@ -37,7 +40,6 @@ import type {
   VoiceGenerationRow,
 } from "@/types/database";
 import type {
-  CreateShortWizardOptions,
   MusicMood,
   Phase06CaptionSettings,
   Phase06DuckingSettings,
@@ -48,27 +50,7 @@ import type {
 
 const activeProductionJobs = new Set<string>();
 
-export function parseWizardOptions(raw: Json | null | undefined): CreateShortWizardOptions {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    return { ...DEFAULT_WIZARD_OPTIONS };
-  }
-  return {
-    ...DEFAULT_WIZARD_OPTIONS,
-    ...(raw as Partial<CreateShortWizardOptions>),
-  };
-}
-
-export function detectSpokenLanguageFromText(topic: string, hintLanguage?: string): string {
-  if (hintLanguage && hintLanguage !== "Auto-detect") return hintLanguage;
-  if (/[\u0900-\u097F]/.test(topic)) return "Hindi";
-  if (/[\u0600-\u06FF]/.test(topic)) {
-    return /[ٹڈڑںےگچپژ]/.test(topic) ? "Urdu" : "Arabic";
-  }
-  if (/[ñáéíóúü¿¡]/i.test(topic)) return "Spanish";
-  if (/[àâçéèêëîïôûù]/i.test(topic)) return "French";
-  if (/[äöüß]/i.test(topic)) return "German";
-  return "English";
-}
+export { detectSpokenLanguageFromText, parseWizardOptions };
 
 async function updatePipelineProgress(options: {
   supabase: SupabaseClient<Database>;

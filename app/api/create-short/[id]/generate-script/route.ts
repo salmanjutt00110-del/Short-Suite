@@ -7,7 +7,7 @@ import { AiProviderError, generateStructuredScript } from "@/lib/ai/script-gener
 import { inferVisualBriefWithAi } from "@/lib/ai/visual-intelligence";
 import { requireApiAuth } from "@/lib/auth/session";
 import { isValidUuid } from "@/lib/auth/validation";
-import { detectSpokenLanguageFromText, parseWizardOptions } from "@/lib/create-short/pipeline";
+import { detectSpokenLanguageFromText, parseWizardOptions } from "@/lib/create-short/schemas";
 import { checkRateLimit } from "@/lib/security/rate-limit";
 import { sanitizeLogMessage } from "@/lib/security/redaction";
 import type { Json, VideoRow } from "@/types/database";

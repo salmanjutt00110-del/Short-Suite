@@ -1,8 +1,11 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { requireApiAuth } from "@/lib/auth/session";
 import { isValidUuid } from "@/lib/auth/validation";
-import { detectSpokenLanguageFromText, parseWizardOptions } from "@/lib/create-short/pipeline";
-import { CreateShortSettingsPatchSchema } from "@/lib/create-short/schemas";
+import {
+  CreateShortSettingsPatchSchema,
+  detectSpokenLanguageFromText,
+  parseWizardOptions,
+} from "@/lib/create-short/schemas";
 import { sanitizeLogMessage } from "@/lib/security/redaction";
 import type { Database, Json, VideoRow } from "@/types/database";
 
