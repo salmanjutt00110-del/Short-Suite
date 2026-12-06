@@ -1,0 +1,41 @@
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: shortsuite-render-worker
+  annotations:
+    run.googleapis.com/ingress: internal-and-cloud-load-balancing
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/minScale: "0"
+        autoscaling.knative.dev/maxScale: "5"
+    spec:
+      containerConcurrency: 2
+      timeoutSeconds: 900
+      containers:
+        - image: REGION-docker.pkg.dev/PROJECT_ID/shortsuite/render-worker:latest
+          ports:
+            - containerPort: 8080
+          resources:
+            limits:
+              cpu: "4"
+              memory: 4Gi
+          env:
+            - name: MAX_CONCURRENT_RENDERS
+              value: "2"
+            - name: SHORTSUITE_FORCE_CPU_ENCODER
+              value: "true"
+            - name: R2_BUCKET_NAME
+              value: shortsuite-exports
+            # Configure secrets in Google Secret Manager before deploying:
+            # NEXT_PUBLIC_SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, R2_ACCOUNT_ID,
+            # R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, CLOUD_RUN_API_SECRET
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 8080
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080

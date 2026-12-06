@@ -1,0 +1,17 @@
+/node_modules
+/.next
+/.vercel
+/.git
+.env
+.env.*
+!.env.example
+/.shortsuite-local-exports
+/tsconfig.tsbuildinfo
+/logo.png
+/shortsuite-a-to-z-guide.pdf
+/docs
+/supabase
+/database
+/worker
+/scripts
+/assets

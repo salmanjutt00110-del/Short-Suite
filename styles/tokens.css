@@ -1,0 +1,19 @@
+:root {
+  --ss-bg: #f8fbff;
+  --ss-bg-secondary: #dceeff;
+  --ss-surface: #ffffff;
+  --ss-surface-elevated: #f3f8ff;
+  --ss-blue: #2563eb;
+  --ss-blue-sky: #38bdf8;
+  --ss-blue-light: #dceeff;
+  --ss-violet: #8b5cf6;
+  --ss-violet-soft: #c4b5fd;
+  --ss-text: #111827;
+  --ss-text-secondary: #475569;
+  --ss-text-muted: #64748b;
+  --ss-border: rgba(37, 99, 235, 0.14);
+  --ss-border-neutral: rgba(17, 24, 39, 0.08);
+  --ss-success: #059669;
+  --ss-error: #dc2626;
+  --ss-caption-red: #ff2d2d;
+}

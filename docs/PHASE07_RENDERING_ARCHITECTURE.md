@@ -1,0 +1,20 @@
+# ShortSuite Phase 07 — Video Rendering, Composition & 7-Day R2 Export Architecture
+
+## 1. Architecture & Implementation Boundaries
+
+- **Implemented Locally & in Codebase**:
+  - `supabase/migrations/202612060009_phase07_video_rendering_and_exports.sql`: Adds `public.video_renders` (with active-package lock index, FORCE RLS owner `SELECT` only, and idempotency key constraint), extends `generation_jobs` lifecycle statuses and `videos` export pointers (trigger-protected), adds SHA-256 `manifest_checksum` on `phase06_render_packages`, and atomic `reserve_render_credit` / `refund_render_credit` Postgres functions.
+  - `lib/render/manifest-validator.ts`: Strictly validates ownership, approved `phase06_render_packages` status, SHA-256 integrity checksum, `1080×1920` safe margins, `30–60s` narration duration range, and per-scene Pixabay/Unsplash/Storage asset references (Pexels strictly blocked).
+  - `lib/render/profiles.ts`: Defines the `1080×1920`, `30 FPS`, `yuv420p` H.264 High@4.1 CRF 20 + AAC 192 kbps 48kHz stereo fast-start export profile, runtime encoder probe (software `libx264` baseline, never misreporting hardware acceleration), category-aware subtle color grading, selective scene motion presets, and transition rules.
+  - `lib/render/caption-overlay.ts`: Uses `@napi-rs/canvas` + self-hosted `.ttf` fonts (`assets/fonts/`: Montserrat, Inter, Anton, Bebas Neue, Oswald, Playfair Display, Manrope, Plus Jakarta Sans, Noto Sans Devanagari, Noto Naskh Arabic) to generate lossless transparent RGBA (`qtrle`) alpha overlays preserving all **30 presets** (chrome metallic gradients, aurora gradients, 3D extrusion stacks, 3D perspective slant, glass highlights, 8-pass strokes, Gaussian glow, directional/multi-layer shadows, typewriter, mask wipe, split motion, RTL Urdu/Arabic, Hindi Devanagari).
+  - `lib/render/media-resolver.ts`: SSRF-safe HTTPS fetcher enforcing origin allowlists (`cdn.pixabay.com`, `images.unsplash.com`, signed Supabase host), size ceilings, timeouts, and retries.
+  - `lib/render/compositor.ts` & `lib/render/ffprobe.ts`: Multi-clip smart crop & Ken Burns/motion prep, `xfade` / cut stitching matched strictly to Phase 06 mixed audio duration, alpha caption overlay compositing, real FFmpeg `-progress pipe:1` frame telemetry, poster thumbnail extraction, and mandatory FFprobe + `volumedetect` + `blackdetect` verification before storage upload.
+  - `lib/render/r2-storage.ts` & `lib/render/retention.ts`: Official `@aws-sdk/client-s3` + `@aws-sdk/s3-request-presigner` Cloudflare R2 private bucket (`users/{userId}/exports/{videoId}/{renderJobId}.mp4`), SHA-256 checksum metadata, HEAD integrity check, presigned download URLs, verified object deletion, 7-day lifecycle rule, and non-destructive expiry cleanup.
+  - `worker/` (`Dockerfile`, `server.mjs`, `cloudrun.yaml`, `deploy.md`): Deployable Google Cloud Run Node 22 + FFmpeg + FFprobe container (`4 vCPU`, `4 GiB RAM`, concurrency `2`, graceful `SIGTERM` drain, `/health` endpoint).
+  - Studio Export UI (`components/StudioExportPanel.tsx`) & My Videos Library (`app/my-videos/page.tsx`, `components/MyVideosClient.tsx`) + 8 API routes under `/api/render/*`.
+
+## 2. Deployment & Verification Separation
+
+- **Cloud Run Deployment**: Container authored cleanly; **not deployed** yet (`gcloud` and `docker` CLIs are absent locally, and GCP Project/Billing/Artifact Registry are not provisioned).
+- **Cloudflare R2 Provisioning**: Official S3 client & 7-day lifecycle logic authored cleanly; requires `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, and `R2_BUCKET_NAME` from Cloudflare Dashboard before live cloud R2 uploads run.
+- **Database Migration**: `202612060009_phase07_video_rendering_and_exports.sql` (`phase07_video_rendering_and_exports`) **applied and verified** on live Supabase `xsojwmmtcprqirwbtqzl` (`video_renders` `FORCE ROW LEVEL SECURITY`, `reserve_render_credit` / `refund_render_credit`, `manifest_checksum`). Server-side render orchestration additionally requires the real `SUPABASE_SERVICE_ROLE_KEY` in `.env.local`.
