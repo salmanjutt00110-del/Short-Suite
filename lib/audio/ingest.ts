@@ -8,6 +8,7 @@ import { promisify } from "node:util";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { ALL_MUSIC_MOODS } from "@/config/music";
 import { createVoiceSignedUrl } from "@/lib/voice/storage";
+import { resolveFfmpegBinary } from "@/lib/render/profiles";
 import type { AudioAssetRow, Database } from "@/types/database";
 
 const execFileAsync = promisify(execFile);
@@ -40,8 +41,7 @@ export interface InspectedMusicFile {
 }
 
 function getFfmpegBinary(): string {
-  const configured = process.env.FFMPEG_PATH?.trim();
-  return configured && configured.length > 0 ? configured : "ffmpeg";
+  return resolveFfmpegBinary();
 }
 
 function isPrivateOrLoopbackHost(hostname: string): boolean {

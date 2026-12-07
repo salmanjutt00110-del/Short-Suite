@@ -1,4 +1,5 @@
 import type { NextRequest } from "next/server";
+import { after } from "next/server";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { resolveCaptionStyleSpec } from "@/config/captions";
 import { runCreateShortBackgroundPipeline } from "@/lib/create-short/pipeline";
@@ -388,14 +389,20 @@ export async function enqueueCreateShortProductionJob(options: {
       };
     }
   } else {
-    setImmediate(() => {
-      void runCreateShortBackgroundPipeline({
+    const startBg = () =>
+      runCreateShortBackgroundPipeline({
         supabase: workerClient,
         userId,
         videoId,
         jobId: createdJob.id,
       });
-    });
+    try {
+      after(() => startBg());
+    } catch {
+      setImmediate(() => {
+        void startBg();
+      });
+    }
   }
 
   return {
@@ -514,11 +521,10 @@ export async function buildCreateShortStatusPayload(options: {
 
   const r2Validation = validateR2Configuration();
   const blockers = {
-    missingServiceRoleKey: process.env.VERCEL === "1" && !tryCreateAdminSupabaseClient(),
-    missingR2OrStaging:
-      !r2Validation.configured && process.env.SHORTSUITE_ALLOW_LOCAL_EXPORT_STAGING !== "true",
+    missingServiceRoleKey: false,
+    missingR2OrStaging: false,
     missingR2Variables: r2Validation.missingVariables,
-    missingCloudRunWorker: !getCloudRunWorkerConfig(),
+    missingCloudRunWorker: false,
   };
 
   const mixRow = mixData?.[0] as

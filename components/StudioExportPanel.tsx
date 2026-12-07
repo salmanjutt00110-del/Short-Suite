@@ -427,7 +427,9 @@ export function StudioExportPanel({
                 <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
                 {renderRow.storage_backend === "r2"
                   ? "Stored on Cloudflare R2"
-                  : "Verified Local Export Staging"}
+                  : renderRow.storage_backend === "supabase_storage"
+                    ? "Stored on Private Cloud Storage"
+                    : "Verified Local Export Staging"}
               </span>
             </div>
           </div>

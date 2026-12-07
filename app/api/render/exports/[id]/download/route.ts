@@ -83,7 +83,9 @@ export async function GET(
   }
 
   const signed = await createSignedExportDownloadUrl({
-    storageBackend: "r2",
+    supabase: auth.supabase,
+    storageBackend: row.storage_backend,
+    bucket: row.r2_bucket,
     objectKey,
     filename,
     disposition: isPreview || kind === "thumbnail" ? "inline" : "attachment",
@@ -92,7 +94,7 @@ export async function GET(
 
   if (!signed) {
     return NextResponse.json(
-      { error: "Export object is missing or expired on Cloudflare R2." },
+      { error: "Export object is missing or expired." },
       { status: 404 }
     );
   }

@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { resolveFfmpegBinary } from "@/lib/render/profiles";
 
 const execFileAsync = promisify(execFile);
 
@@ -126,8 +127,7 @@ export function parseMp3Buffer(buffer: Buffer): AudioInspection {
 }
 
 function getFfmpegBinary(): string {
-  const configured = process.env.FFMPEG_PATH?.trim();
-  return configured && configured.length > 0 ? configured : "ffmpeg";
+  return resolveFfmpegBinary();
 }
 
 export function parseWavBuffer(buffer: Buffer): WavInspection {

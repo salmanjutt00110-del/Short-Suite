@@ -105,7 +105,7 @@ interface StatusResultPayload {
   durationSeconds: number | null;
   fileSizeBytes: number | null;
   expiresAt: string | null;
-  storageBackend: "r2" | "local_qa_staging";
+  storageBackend: "r2" | "supabase_storage" | "local_qa_staging";
   title: string;
   description: string | null;
   hashtags: string[];
@@ -737,7 +737,7 @@ export function CreateShortWizard({
       {
         id: "voice",
         label: "AI Voiceover & Word-Level Timings",
-        detail: isVoiceDone ? "Narration & Whisper timestamps ready" : "Kokoro / Edge TTS synthesis",
+        detail: isVoiceDone ? "Narration & Whisper timestamps ready" : "Edge Neural / Kokoro TTS synthesis",
         done: isVoiceDone,
         active:
           overallStage === "voice_generating" ||

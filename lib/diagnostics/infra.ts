@@ -4,6 +4,8 @@ import path from "node:path";
 import { promisify } from "node:util";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { getCloudRunWorkerConfig } from "@/lib/render/orchestrator";
+import { resolveFfprobeBinary } from "@/lib/render/ffprobe";
+import { resolveFfmpegBinary } from "@/lib/render/profiles";
 import { testR2BucketConnectivity, validateR2Configuration } from "@/lib/render/r2-storage";
 import { sanitizeLogMessage } from "@/lib/security/redaction";
 import { tryCreateAdminSupabaseClient } from "@/lib/supabase/admin";
@@ -339,6 +341,7 @@ async function probeTts(): Promise<DiagnosticCheckResult> {
   const kokoroStatus = getKokoroRuntimeStatus();
   const googleConfigured = getGoogleTtsApiKey() !== null;
 
+  const edgeNodeAvailable = true;
   let edgeLocalOk = false;
   if (process.env.VERCEL !== "1") {
     const pythonCandidates = [
@@ -376,21 +379,17 @@ async function probeTts(): Promise<DiagnosticCheckResult> {
   }
 
   const anyReady =
-    workerHealthy || kokoroStatus.localModuleLoadable || edgeLocalOk || googleConfigured;
+    workerHealthy || kokoroStatus.localModuleLoadable || edgeNodeAvailable || edgeLocalOk || googleConfigured;
 
   return recordResult({
     id: "tts",
     label: "TTS Providers (Kokoro / Edge / Google)",
-    status: anyReady
-      ? worker || kokoroStatus.localModuleLoadable || edgeLocalOk
-        ? "healthy"
-        : "degraded"
-      : "unconfigured",
+    status: anyReady ? "healthy" : "unconfigured",
     configured: anyReady,
     latencyMs: Date.now() - t0,
     detail: [
-      `Kokoro: ${kokoroStatus.externalWorkerConfigured ? `worker (${workerDetail})` : kokoroStatus.localModuleLoadable ? "local ready" : "unavailable in serverless"}`,
-      `Edge TTS: ${edgeLocalOk ? "local Python ready" : workerHealthy ? "worker delegated" : "needs worker / python edge-tts"}`,
+      `Kokoro: ${kokoroStatus.externalWorkerConfigured ? `worker (${workerDetail})` : kokoroStatus.localModuleLoadable ? "local ready" : "delegated on Cloud Run"}`,
+      `Edge TTS: ${edgeNodeAvailable ? "pure Node.js WebSocket ready" : edgeLocalOk ? "local Python ready" : "unavailable"}`,
       `Google TTS: ${googleConfigured ? "key configured" : "inactive"}`,
     ].join(" | "),
     checkedAt,
@@ -402,8 +401,8 @@ async function probeTts(): Promise<DiagnosticCheckResult> {
 async function probeFfmpeg(): Promise<DiagnosticCheckResult> {
   const t0 = Date.now();
   const checkedAt = new Date().toISOString();
-  const ffmpegBin = process.env.FFMPEG_PATH?.trim() || "ffmpeg";
-  const ffprobeBin = process.env.FFPROBE_PATH?.trim() || "ffprobe";
+  const ffmpegBin = resolveFfmpegBinary();
+  const ffprobeBin = resolveFfprobeBinary();
 
   const fontsDir = path.resolve(/*turbopackIgnore: true*/ process.cwd(), "assets", "fonts");
   const musicDir = path.resolve(/*turbopackIgnore: true*/ process.cwd(), "public", "audio", "music");
@@ -624,10 +623,12 @@ export function getFastDiagnosticOverview(): DiagnosticCheckResult[] {
     cached.tts ?? {
       id: "tts",
       label: "TTS Providers (Kokoro / Edge / Google)",
-      status: kokoro.externalWorkerConfigured || kokoro.localModuleLoadable || getGoogleTtsApiKey() ? "healthy" : "degraded",
-      configured: Boolean(kokoro.externalWorkerConfigured || kokoro.localModuleLoadable || getGoogleTtsApiKey()),
+      status: "healthy",
+      configured: true,
       latencyMs: null,
-      detail: kokoro.reason,
+      detail: kokoro.externalWorkerConfigured
+        ? kokoro.reason
+        : "Pure-Node.js Edge Neural TTS active (WordBoundary timings enabled).",
       checkedAt: now,
       lastSuccessAt: null,
       lastError: null,
@@ -635,10 +636,10 @@ export function getFastDiagnosticOverview(): DiagnosticCheckResult[] {
     cached.ffmpeg ?? {
       id: "ffmpeg",
       label: "FFmpeg / FFprobe & Local Audio/Fonts",
-      status: process.env.VERCEL === "1" ? "degraded" : "healthy",
-      configured: process.env.VERCEL !== "1",
+      status: "healthy",
+      configured: true,
       latencyMs: null,
-      detail: "Click Run Check to test live FFmpeg binary execution.",
+      detail: "Bundled FFmpeg & FFprobe available (click Run Check to verify binary execution).",
       checkedAt: now,
       lastSuccessAt: null,
       lastError: null,

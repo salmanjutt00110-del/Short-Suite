@@ -274,7 +274,7 @@ export interface VideoLibraryItem {
   resolution?: string;
   fps?: number;
   expiresAt?: string;
-  storageBackend?: "r2" | "local_qa_staging";
+  storageBackend?: "r2" | "supabase_storage" | "local_qa_staging";
   suggestedDescription?: string;
   canRegenerate?: boolean;
   productionStage?: string;

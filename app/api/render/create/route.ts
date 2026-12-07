@@ -5,6 +5,8 @@ import { createAndDispatchRenderJob } from "@/lib/render/orchestrator";
 import { RenderCreateSchema } from "@/lib/render/schemas";
 import { checkRateLimit } from "@/lib/security/rate-limit";
 
+export const maxDuration = 300;
+
 export async function POST(request: NextRequest) {
   const auth = await requireApiAuth(request);
   if (!auth.ok) return auth.response;

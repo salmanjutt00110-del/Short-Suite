@@ -1,4 +1,4 @@
-import { createAdminSupabaseClient } from "@/lib/supabase/admin";
+import { tryCreateAdminSupabaseClient } from "@/lib/supabase/admin";
 import { deleteExportArtifactAndVerify } from "@/lib/render/r2-storage";
 import type { VideoRenderRow } from "@/types/database";
 
@@ -28,7 +28,10 @@ export async function cleanupExpiredRenderExports(options?: {
   expiredCount: number;
   failedDeletions: number;
 }> {
-  const admin = createAdminSupabaseClient();
+  const admin = tryCreateAdminSupabaseClient();
+  if (!admin) {
+    return { checkedCount: 0, expiredCount: 0, failedDeletions: 0 };
+  }
   const nowIso = new Date().toISOString();
 
   let query = admin
@@ -51,7 +54,9 @@ export async function cleanupExpiredRenderExports(options?: {
 
   for (const row of expiredRows) {
     const delResult = await deleteExportArtifactAndVerify({
+      supabase: admin,
       storageBackend: row.storage_backend,
+      bucket: row.r2_bucket,
       objectKey: row.r2_object_key,
       thumbnailObjectKey: row.thumbnail_object_key,
     });

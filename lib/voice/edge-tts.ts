@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { MsEdgeTTS, OUTPUT_FORMAT, ProsodyOptions } from "msedge-tts";
 import { getVoiceWorkerConfig } from "@/lib/supabase/env";
 import { inspectAudioBuffer, mergeAudioChunksWithFfmpeg } from "@/lib/voice/audio-inspect";
 
@@ -127,6 +128,181 @@ async function synthesizeEdgeViaExternalWorker(options: {
   }
 }
 
+async function synthesizeChunkViaNodeEdgeTts(options: {
+  text: string;
+  voiceId: string;
+  rateStr: string;
+  timeoutMs: number;
+}): Promise<{ buffer: Buffer; wordEvents: EdgeWordBoundaryEvent[] }> {
+  const tts = new MsEdgeTTS({
+    connectionTimeoutMs: 10_000,
+    synthesisTimeoutMs: Math.min(35_000, options.timeoutMs),
+  });
+
+  try {
+    await tts.setMetadata(options.voiceId, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3, {
+      wordBoundaryEnabled: true,
+      sentenceBoundaryEnabled: false,
+    });
+
+    const prosody = new ProsodyOptions();
+    prosody.rate = options.rateStr;
+
+    const { audioStream, metadataStream } = tts.toStream(options.text, prosody);
+    const audioChunks: Buffer[] = [];
+    const wordEvents: EdgeWordBoundaryEvent[] = [];
+
+    if (metadataStream) {
+      metadataStream.on("data", (chunk: Buffer | string) => {
+        const raw = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+        try {
+          const parsed = JSON.parse(raw) as {
+            Metadata?: Array<{
+              Type?: string;
+              Data?: {
+                Offset?: number;
+                Duration?: number;
+                text?: { Text?: string };
+              };
+            }>;
+          };
+          for (const item of parsed.Metadata ?? []) {
+            if (item?.Type === "WordBoundary" && item.Data) {
+              const offsetSec = Number(item.Data.Offset ?? 0) / 10_000_000;
+              const durSec = Number(item.Data.Duration ?? 0) / 10_000_000;
+              const wordText = item.Data.text?.Text?.trim() ?? "";
+              if (wordText) {
+                const start = Number(Math.max(0, offsetSec).toFixed(3));
+                const end = Number(Math.max(start + 0.04, offsetSec + durSec).toFixed(3));
+                wordEvents.push({ text: wordText, start, end });
+              }
+            }
+          }
+        } catch {
+          // Ignore partial or non-JSON metadata frames
+        }
+      });
+    }
+
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          reject(new Error(`Node Edge TTS timed out after ${Math.round(options.timeoutMs / 1000)}s.`));
+        }
+      }, options.timeoutMs);
+
+      audioStream.on("data", (d: Buffer | Uint8Array) => {
+        audioChunks.push(Buffer.isBuffer(d) ? d : Buffer.from(d));
+      });
+      audioStream.on("end", () => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      audioStream.on("error", (err: Error) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          reject(err);
+        }
+      });
+    });
+
+    const buffer = Buffer.concat(audioChunks);
+    if (buffer.length < 128) {
+      throw new Error(`Node Edge TTS returned empty audio (${buffer.length} bytes) for ${options.voiceId}.`);
+    }
+
+    return { buffer, wordEvents };
+  } finally {
+    try {
+      tts.close();
+    } catch {
+      // Best-effort socket cleanup
+    }
+  }
+}
+
+async function synthesizeEdgeViaNodeJs(options: {
+  chunks: string[];
+  voiceId: string;
+  rateStr: string;
+  timeoutMs: number;
+}): Promise<EdgeTtsSynthesisResult> {
+  const chunkBuffers: Buffer[] = [];
+  const combinedWordEvents: EdgeWordBoundaryEvent[] = [];
+  let cumulativeOffsetSec = 0;
+
+  for (const text of options.chunks) {
+    let chunkResult: { buffer: Buffer; wordEvents: EdgeWordBoundaryEvent[] } | null = null;
+    let lastErr: unknown;
+
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        chunkResult = await synthesizeChunkViaNodeEdgeTts({
+          text,
+          voiceId: options.voiceId,
+          rateStr: options.rateStr,
+          timeoutMs: Math.min(35_000, options.timeoutMs),
+        });
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (attempt < 2) {
+          await new Promise((r) => setTimeout(r, 350));
+        }
+      }
+    }
+
+    if (!chunkResult) {
+      throw lastErr instanceof Error
+        ? lastErr
+        : new Error(`Node Edge TTS synthesis failed for voice ${options.voiceId}.`);
+    }
+
+    const inspected = await inspectAudioBuffer(chunkResult.buffer, "mp3");
+    chunkBuffers.push(chunkResult.buffer);
+
+    for (const ev of chunkResult.wordEvents) {
+      const start = Number((cumulativeOffsetSec + ev.start).toFixed(3));
+      const end = Number((cumulativeOffsetSec + ev.end).toFixed(3));
+      combinedWordEvents.push({
+        text: ev.text,
+        start,
+        end: end > start ? end : Number((start + 0.04).toFixed(3)),
+      });
+    }
+
+    cumulativeOffsetSec = Number((cumulativeOffsetSec + inspected.durationSeconds).toFixed(3));
+  }
+
+  const firstChunk = chunkBuffers[0];
+  if (!firstChunk) {
+    throw new Error("Node Edge TTS produced zero valid audio chunks.");
+  }
+
+  const mergedBuffer =
+    chunkBuffers.length === 1
+      ? firstChunk
+      : await mergeAudioChunksWithFfmpeg(chunkBuffers, "mp3");
+  const finalInspection = await inspectAudioBuffer(mergedBuffer, "mp3");
+
+  return {
+    audioBuffer: mergedBuffer,
+    format: "mp3",
+    mimeType: "audio/mpeg",
+    durationSeconds: finalInspection.durationSeconds,
+    sampleRate: finalInspection.sampleRate,
+    wordEvents: combinedWordEvents,
+    chunkCount: chunkBuffers.length,
+    model: `edge-tts-node:${options.voiceId}`,
+  };
+}
+
 const EDGE_PYTHON_RUNNER = `
 import asyncio, json, os, sys
 import edge_tts
@@ -232,12 +408,25 @@ export async function synthesizeWithEdgeTts(options: {
     return externalResult;
   }
 
-  if (process.env.VERCEL === "1") {
-    throw new EdgeTtsUnavailableError(
-      "Edge TTS Python runtime requires the dedicated Cloud Run / Voice Worker on Vercel."
-    );
+  // Primary serverless & cross-platform path: pure-Node.js Microsoft Edge Neural WebSocket TTS
+  try {
+    return await synthesizeEdgeViaNodeJs({
+      chunks: options.chunks,
+      voiceId: options.voiceId,
+      rateStr,
+      timeoutMs,
+    });
+  } catch (nodeErr) {
+    if (process.env.VERCEL === "1") {
+      throw new EdgeTtsUnavailableError(
+        `Edge Neural TTS synthesis failed on serverless (${options.voiceId}): ${
+          nodeErr instanceof Error ? nodeErr.message : "WebSocket synthesis error"
+        }`
+      );
+    }
   }
 
+  // Non-serverless fallback: local Python edge-tts CLI when Node WebSocket failed
   const pythonBin = await getPythonBinary();
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "shortsuite-edge-"));
 

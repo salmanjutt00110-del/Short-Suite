@@ -4,6 +4,8 @@ import { isValidUuid } from "@/lib/auth/validation";
 import { enqueueCreateShortProductionJob } from "@/lib/create-short/dispatch";
 import { checkRateLimit } from "@/lib/security/rate-limit";
 
+export const maxDuration = 300;
+
 export async function POST(
   request: NextRequest,
   context: { params: Promise<{ id: string }> }

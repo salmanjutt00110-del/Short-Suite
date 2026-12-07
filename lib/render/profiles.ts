@@ -1,4 +1,7 @@
 import { execFile } from "node:child_process";
+import fs from "node:fs";
+import { createRequire } from "node:module";
+import path from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -34,8 +37,8 @@ export const DEFAULT_RENDER_PROFILE: RenderProfileSpec = {
   audioSampleRate: 48000,
   audioChannels: 2,
   crf: 20,
-  maxBitrate: "6500k",
-  bufsize: "13000k",
+  maxBitrate: "5500k",
+  bufsize: "11000k",
   keyframeIntervalFrames: 60,
   minDurationSeconds: 15,
   maxDurationSeconds: 65,
@@ -47,14 +50,38 @@ export interface DetectedVideoEncoder {
   reason: string;
 }
 
+let cachedFfmpegPath: string | null = null;
+
+/**
+ * Resolves the FFmpeg binary path across local dev, Vercel Fluid Compute, and Cloud Run.
+ * Prefers explicit FFMPEG_PATH when valid, then bundled @ffmpeg-installer/ffmpeg, then PATH.
+ */
 export function resolveFfmpegBinary(): string {
-  return process.env.FFMPEG_PATH?.trim() || "ffmpeg";
+  if (cachedFfmpegPath) return cachedFfmpegPath;
+
+  const explicit = process.env.FFMPEG_PATH?.trim();
+  if (explicit && (!path.isAbsolute(explicit) || fs.existsSync(/*turbopackIgnore: true*/ explicit))) {
+    cachedFfmpegPath = explicit;
+    return explicit;
+  }
+
+  try {
+    const req = createRequire(/*turbopackIgnore: true*/ path.join(process.cwd(), "package.json"));
+    const installer = req("@ffmpeg-installer/ffmpeg") as { path?: string };
+    if (installer?.path && fs.existsSync(/*turbopackIgnore: true*/ installer.path)) {
+      cachedFfmpegPath = installer.path;
+      return installer.path;
+    }
+  } catch {
+    // Fall through to system binary
+  }
+
+  cachedFfmpegPath = "ffmpeg";
+  return cachedFfmpegPath;
 }
 
 /**
- * Probes real runtime encoder support instead of assuming a GPU is available.
- * Tests candidate hardware encoders on a tiny 2-frame synthetic clip and cleanly
- * falls back to software libx264 unless verified functional.
+ * Probes real runtime encoder support cleanly; defaults to deterministic libx264 on CPU/Cloud Run/Vercel.
  */
 export async function detectRuntimeVideoEncoder(
   ffmpegBin = resolveFfmpegBinary()
@@ -64,7 +91,7 @@ export async function detectRuntimeVideoEncoder(
     return {
       encoder: "libx264",
       hardwareAccelerated: false,
-      reason: "Deterministic CPU libx264 baseline active for Cloud Run & quality parity.",
+      reason: "Deterministic CPU libx264 baseline active for Vercel & Cloud Run quality parity.",
     };
   }
 
@@ -116,7 +143,7 @@ export async function detectRuntimeVideoEncoder(
         reason: `Verified ${candidate} hardware encoder via live frame encode check.`,
       };
     } catch {
-      // Driver or GPU absent; try next candidate
+      // Try next encoder
     }
   }
 
@@ -128,24 +155,27 @@ export async function detectRuntimeVideoEncoder(
 }
 
 /**
- * Category-aware subtle finishing profile (never over-saturates or damages source media).
+ * Niche-aware cinematic finishing filter chain (high contrast punch + crisp sharpness + soft dark vignette).
  */
 export function resolveCategoryColorFilter(category: string): string {
   const c = category.toLowerCase();
-  if (c.includes("space") || c.includes("cosmos") || c.includes("scifi")) {
-    return "eq=contrast=1.06:brightness=0.0:saturation=1.06";
+  if (c.includes("luxury") || c.includes("car") || c.includes("auto") || c.includes("supercar")) {
+    return "eq=contrast=1.09:brightness=-0.01:saturation=1.12,unsharp=5:5:0.48:3:3:0.0,vignette=PI/6.5";
   }
-  if (c.includes("luxury") || c.includes("car") || c.includes("auto")) {
-    return "eq=contrast=1.05:brightness=0.0:saturation=1.07";
+  if (c.includes("space") || c.includes("cosmos") || c.includes("scifi")) {
+    return "eq=contrast=1.07:brightness=0.0:saturation=1.08,unsharp=5:5:0.35:3:3:0.0,vignette=PI/7";
+  }
+  if (c.includes("aesthetic") || c.includes("calm") || c.includes("lofi") || c.includes("dreamy")) {
+    return "eq=contrast=1.04:brightness=0.01:saturation=1.05,vignette=PI/7.5";
   }
   if (c.includes("fact") || c.includes("science") || c.includes("tech")) {
-    return "eq=contrast=1.03:brightness=0.01:saturation=1.03";
+    return "eq=contrast=1.06:brightness=0.01:saturation=1.07,unsharp=5:5:0.42:3:3:0.0,vignette=PI/7.2";
   }
   if (c.includes("podcast") || c.includes("mindset") || c.includes("interview")) {
-    return "eq=contrast=1.02:brightness=0.01:saturation=1.01";
+    return "eq=contrast=1.04:brightness=0.01:saturation=1.03,vignette=PI/7";
   }
-  // Motivational / cinematic default: rich contrast, clean skin tones
-  return "eq=contrast=1.05:brightness=-0.01:saturation=1.04";
+  // Motivational / fitness default: deep gritty contrast & crisp highlight pop
+  return "eq=contrast=1.08:brightness=-0.015:saturation=1.07,unsharp=5:5:0.45:3:3:0.0,vignette=PI/6";
 }
 
 export type SceneMotionPreset =
@@ -153,55 +183,80 @@ export type SceneMotionPreset =
   | "controlled_pull_out"
   | "subtle_pan"
   | "punch_zoom"
+  | "speed_ramp"
   | "native";
 
 export type SceneTransitionKind =
   | "cut"
+  | "flash"
   | "fade"
   | "dissolve"
   | "wipeleft"
   | "smoothleft"
   | "fadeblack";
 
+export function isDynamicRampCategory(category: string): boolean {
+  const c = category.toLowerCase();
+  return /(luxury|car|supercar|auto|motivat|fitness|workout|sport|hype|viral)/.test(c);
+}
+
 export function selectMotionPresetForScene(options: {
   sceneIndex: number;
   mediaType: "video" | "image";
   requestedEffect?: string | null;
+  category?: string;
 }): SceneMotionPreset {
   const req = (options.requestedEffect || "").toLowerCase();
   if (options.mediaType === "image") {
-    const cycle: SceneMotionPreset[] = ["slow_push_in", "controlled_pull_out", "subtle_pan"];
+    const cycle: SceneMotionPreset[] = ["slow_push_in", "controlled_pull_out", "subtle_pan", "punch_zoom"];
     return cycle[options.sceneIndex % cycle.length]!;
   }
+  const cat = (options.category || "").toLowerCase();
+  const isAutomotive = /(car|supercar|auto|luxury|racing|speed)/.test(cat);
+  const isHighEnergy = isDynamicRampCategory(cat);
+
+  if (req.includes("ramp")) return "speed_ramp";
+  if (req.includes("punch")) return "punch_zoom";
   if (req.includes("push") || req.includes("zoom-in")) return "slow_push_in";
   if (req.includes("pull") || req.includes("zoom-out")) return "controlled_pull_out";
   if (req.includes("pan")) return "subtle_pan";
-  if (req.includes("punch")) return "punch_zoom";
-  // Selectively alternate gentle motion vs native motion so clips do not all zoom identically
-  if (options.sceneIndex === 0) return "slow_push_in";
-  if (options.sceneIndex % 3 === 1) return "native";
-  if (options.sceneIndex % 3 === 2) return "controlled_pull_out";
-  return "native";
+
+  if (isAutomotive) {
+    const autoCycle: SceneMotionPreset[] = ["punch_zoom", "speed_ramp", "slow_push_in", "speed_ramp", "controlled_pull_out"];
+    return autoCycle[options.sceneIndex % autoCycle.length]!;
+  }
+  if (isHighEnergy) {
+    const energyCycle: SceneMotionPreset[] = ["punch_zoom", "slow_push_in", "speed_ramp", "controlled_pull_out"];
+    return energyCycle[options.sceneIndex % energyCycle.length]!;
+  }
+
+  const calmCycle: SceneMotionPreset[] = ["slow_push_in", "subtle_pan", "controlled_pull_out"];
+  return calmCycle[options.sceneIndex % calmCycle.length]!;
 }
 
 export function selectTransitionForScene(options: {
   sceneIndex: number;
   transitionSuggestion?: string | null;
   hasWhooshAtBoundary?: boolean;
+  category?: string;
 }): { kind: SceneTransitionKind; durationSec: number } {
   const sug = (options.transitionSuggestion || "").toLowerCase();
+  const dynamic = isDynamicRampCategory(options.category || "");
+
+  if (dynamic && (options.hasWhooshAtBoundary || sug.includes("flash") || sug.includes("whip") || options.sceneIndex % 2 === 0)) {
+    return { kind: "flash", durationSec: 0.14 };
+  }
   if (options.hasWhooshAtBoundary || sug.includes("wipe") || sug.includes("whip")) {
-    return { kind: "smoothleft", durationSec: 0.24 };
+    return { kind: "smoothleft", durationSec: 0.18 };
   }
   if (sug.includes("dissolve")) {
-    return { kind: "dissolve", durationSec: 0.3 };
+    return { kind: "dissolve", durationSec: 0.2 };
   }
   if (sug.includes("fade") || sug.includes("cross")) {
-    return { kind: "fade", durationSec: 0.26 };
+    return { kind: "fade", durationSec: 0.18 };
   }
-  // Prefer crisp cuts interleaved with subtle dissolves/fades rather than spamming effects on every boundary
   if (options.sceneIndex % 3 === 0) {
-    return { kind: "fade", durationSec: 0.22 };
+    return { kind: "fade", durationSec: 0.16 };
   }
   return { kind: "cut", durationSec: 0 };
 }

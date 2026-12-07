@@ -6,6 +6,7 @@ import {
   type VoiceCatalogEntry,
 } from "@/config/voices";
 import { sanitizeLogMessage } from "@/lib/security/redaction";
+import { getVoiceWorkerConfig } from "@/lib/supabase/env";
 import { prepareScriptForSpeech } from "@/lib/voice/normalizer";
 import { clampSpeechSpeed, synthesizeWithKokoro } from "@/lib/voice/kokoro";
 import { synthesizeWithEdgeTts, type EdgeWordBoundaryEvent } from "@/lib/voice/edge-tts";
@@ -37,9 +38,13 @@ export async function executeTtsWithFallback(options: {
   previewSingleChunk?: boolean;
   onAttemptFailed?: (info: { provider: string; voiceId: string; message: string }) => Promise<void> | void;
 }): Promise<ExecutedTtsResult> {
-  const chain = getFallbackVoiceChain(options.primaryVoice, {
+  const rawChain = getFallbackVoiceChain(options.primaryVoice, {
     includeGoogleTts: isGoogleCloudTtsConfigured(),
   });
+  const skipLocalKokoro = process.env.VERCEL === "1" && !getVoiceWorkerConfig();
+  const chain = skipLocalKokoro
+    ? rawChain.filter((c) => c.provider !== "kokoro")
+    : rawChain;
   const attempts: ExecutedTtsResult["attempts"] = [];
 
   for (let i = 0; i < chain.length; i++) {
@@ -111,7 +116,7 @@ export async function executeTtsWithFallback(options: {
       attempts.push({ provider: cand.provider, voiceId: cand.voiceId });
       return {
         effectiveVoice: cand,
-        fallbackUsed: i > 0,
+        fallbackUsed: i > 0 || cand.id !== options.primaryVoice.id,
         attempts,
         audioBuffer,
         format,

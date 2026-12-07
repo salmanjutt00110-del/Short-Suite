@@ -2,6 +2,7 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import type { SupabaseClient } from "@supabase/supabase-js";
 import {
   DeleteObjectCommand,
   GetObjectCommand,
@@ -13,6 +14,9 @@ import {
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { computeFileSha256 } from "@/lib/render/ffprobe";
 import { RenderPipelineError } from "@/lib/render/media-resolver";
+import type { Database } from "@/types/database";
+
+export const SUPABASE_VIDEO_EXPORTS_BUCKET = "video-exports";
 
 export interface R2EnvConfig {
   accountId: string;
@@ -146,6 +150,7 @@ export function getLocalQaStagingRoot(): string {
 }
 
 export async function uploadRenderExportArtifacts(options: {
+  supabase?: SupabaseClient<Database>;
   userId: string;
   videoId: string;
   renderJobId: string;
@@ -153,7 +158,7 @@ export async function uploadRenderExportArtifacts(options: {
   thumbnailFilePath: string;
   allowLocalStagingFallback?: boolean;
 }): Promise<{
-  storageBackend: "r2" | "local_qa_staging";
+  storageBackend: "r2" | "supabase_storage" | "local_qa_staging";
   bucket: string;
   mp4ObjectKey: string;
   thumbnailObjectKey: string;
@@ -179,6 +184,59 @@ export async function uploadRenderExportArtifacts(options: {
 
   const cfg = getR2Config();
   if (!cfg) {
+    if (options.supabase) {
+      // RLS scopes access by foldername(name)[1] == auth.uid()
+      const sbMp4Key = `${options.userId}/${options.videoId}/renders/${options.renderJobId}.mp4`;
+      const sbThumbKey = `${options.userId}/${options.videoId}/renders/${options.renderJobId}.jpg`;
+      const mp4Buf = await fsp.readFile(options.mp4FilePath);
+
+      const mp4Up = await options.supabase.storage
+        .from(SUPABASE_VIDEO_EXPORTS_BUCKET)
+        .upload(sbMp4Key, mp4Buf, {
+          contentType: "video/mp4",
+          upsert: true,
+        });
+
+      if (mp4Up.error) {
+        throw new RenderPipelineError(
+          "R2_UPLOAD_FAILED",
+          `Failed uploading verified MP4 to Supabase Storage: ${mp4Up.error.message}`,
+          { retryable: true, httpStatus: 502 }
+        );
+      }
+
+      if (fs.existsSync(options.thumbnailFilePath)) {
+        const thumbBuf = await fsp.readFile(options.thumbnailFilePath);
+        await options.supabase.storage
+          .from(SUPABASE_VIDEO_EXPORTS_BUCKET)
+          .upload(sbThumbKey, thumbBuf, {
+            contentType: "image/jpeg",
+            upsert: true,
+          })
+          .catch(() => {});
+      }
+
+      const verifySigned = await options.supabase.storage
+        .from(SUPABASE_VIDEO_EXPORTS_BUCKET)
+        .createSignedUrl(sbMp4Key, 60);
+      if (verifySigned.error || !verifySigned.data?.signedUrl) {
+        throw new RenderPipelineError(
+          "STORAGE_INTEGRITY_FAILED",
+          `Supabase Storage export verification failed: ${verifySigned.error?.message ?? "missing object"}`
+        );
+      }
+
+      return {
+        storageBackend: "supabase_storage",
+        bucket: SUPABASE_VIDEO_EXPORTS_BUCKET,
+        mp4ObjectKey: sbMp4Key,
+        thumbnailObjectKey: sbThumbKey,
+        sha256,
+        fileSizeBytes: stat.size,
+        uploadDurationMs: Date.now() - start,
+      };
+    }
+
     if (!options.allowLocalStagingFallback) {
       throw new RenderPipelineError(
         "R2_UPLOAD_FAILED",
@@ -292,12 +350,29 @@ export async function uploadRenderExportArtifacts(options: {
 }
 
 export async function createSignedExportDownloadUrl(options: {
-  storageBackend: "r2" | "local_qa_staging";
+  supabase?: SupabaseClient<Database>;
+  storageBackend: "r2" | "supabase_storage" | "local_qa_staging";
+  bucket?: string | null;
   objectKey: string;
   filename: string;
   disposition: "attachment" | "inline";
   expiresInSeconds?: number;
 }): Promise<string | null> {
+  if (options.storageBackend === "supabase_storage") {
+    if (!options.supabase) return null;
+    const bucket = options.bucket || SUPABASE_VIDEO_EXPORTS_BUCKET;
+    const safeName = options.filename.replace(/[^a-zA-Z0-9._-]/g, "_");
+    const { data, error } = await options.supabase.storage
+      .from(bucket)
+      .createSignedUrl(
+        options.objectKey,
+        options.expiresInSeconds ?? 900,
+        options.disposition === "attachment" ? { download: safeName } : undefined
+      );
+    if (error || !data?.signedUrl) return null;
+    return data.signedUrl;
+  }
+
   if (options.storageBackend !== "r2") {
     return null;
   }
@@ -322,11 +397,26 @@ export async function createSignedExportDownloadUrl(options: {
 }
 
 export async function deleteExportArtifactAndVerify(options: {
-  storageBackend: "r2" | "local_qa_staging";
+  supabase?: SupabaseClient<Database>;
+  storageBackend: "r2" | "supabase_storage" | "local_qa_staging";
+  bucket?: string | null;
   objectKey: string | null;
   thumbnailObjectKey?: string | null;
 }): Promise<{ deleted: boolean; reason?: string }> {
   if (!options.objectKey) {
+    return { deleted: true };
+  }
+
+  if (options.storageBackend === "supabase_storage") {
+    if (!options.supabase) {
+      return { deleted: false, reason: "Supabase client missing for export deletion." };
+    }
+    const keys = [options.objectKey, options.thumbnailObjectKey].filter(Boolean) as string[];
+    const bucket = options.bucket || SUPABASE_VIDEO_EXPORTS_BUCKET;
+    const { error } = await options.supabase.storage.from(bucket).remove(keys);
+    if (error) {
+      return { deleted: false, reason: error.message };
+    }
     return { deleted: true };
   }
 

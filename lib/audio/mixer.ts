@@ -9,6 +9,7 @@ import { AUDIO_ASSETS_BUCKET } from "@/lib/audio/ingest";
 import { buildMusicTimelinePlan, type MusicTimelinePlan } from "@/lib/audio/music-engine";
 import { extractSpeechIntervals, type GeneratedSfxCue } from "@/lib/audio/sfx-automation";
 import { createVoiceSignedUrl } from "@/lib/voice/storage";
+import { resolveFfmpegBinary } from "@/lib/render/profiles";
 import type { AlignedWordTiming } from "@/lib/voice/aligner";
 import type { AudioAssetRow, Database } from "@/types/database";
 import type { Phase06DuckingSettings, Phase06SpeechInterval } from "@/types/shortsuite";
@@ -43,8 +44,7 @@ export interface MixRenderResult {
 }
 
 function getFfmpegBinary(): string {
-  const configured = process.env.FFMPEG_PATH?.trim();
-  return configured && configured.length > 0 ? configured : "ffmpeg";
+  return resolveFfmpegBinary();
 }
 
 function getDuckingParams(intensity: Phase06DuckingSettings["intensity"]): {

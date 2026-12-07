@@ -7,6 +7,8 @@ import {
   VoicePipelineError,
 } from "@/lib/voice/pipeline";
 
+export const maxDuration = 120;
+
 export async function POST(request: NextRequest) {
   const auth = await requireApiAuth(request);
   if (!auth.ok) return auth.response;

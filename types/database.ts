@@ -97,7 +97,8 @@ export type DbMediaSource =
   | "edge_tts"
   | "google_tts"
   | "ffmpeg_render"
-  | "r2_storage";
+  | "r2_storage"
+  | "supabase_storage";
 
 export type DbSubscriptionPlan = "free" | "starter" | "pro" | "business";
 export type DbSubscriptionStatus =
@@ -408,7 +409,7 @@ export type VideoRenderRow = {
   audio_codec: string;
   duration_seconds: number | null;
   file_size_bytes: number | null;
-  storage_backend: "r2" | "local_qa_staging";
+  storage_backend: "r2" | "supabase_storage" | "local_qa_staging";
   r2_bucket: string | null;
   r2_object_key: string | null;
   checksum: string | null;
@@ -1075,7 +1076,7 @@ export type Database = {
           audio_codec?: string;
           duration_seconds?: number | null;
           file_size_bytes?: number | null;
-          storage_backend?: "r2" | "local_qa_staging";
+          storage_backend?: "r2" | "supabase_storage" | "local_qa_staging";
           r2_bucket?: string | null;
           r2_object_key?: string | null;
           checksum?: string | null;
@@ -1103,7 +1104,7 @@ export type Database = {
           hardware_accelerated?: boolean;
           duration_seconds?: number | null;
           file_size_bytes?: number | null;
-          storage_backend?: "r2" | "local_qa_staging";
+          storage_backend?: "r2" | "supabase_storage" | "local_qa_staging";
           r2_bucket?: string | null;
           r2_object_key?: string | null;
           checksum?: string | null;

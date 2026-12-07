@@ -62,7 +62,7 @@ export interface ExecutedRenderResult {
   verification: FfprobeVerificationReport;
   encoderUsed: string;
   hardwareAccelerated: boolean;
-  storageBackend: "r2" | "local_qa_staging";
+  storageBackend: "r2" | "supabase_storage" | "local_qa_staging";
   bucket: string;
   mp4ObjectKey: string;
   thumbnailObjectKey: string;
@@ -78,57 +78,81 @@ function buildSmartCropFilter(options: {
   fps: number;
   categoryFilter: string;
   sceneIndex: number;
+  category: string;
+  transitionKind: string;
 }): string {
-  const { scene, targetDurSec, fps, categoryFilter, sceneIndex } = options;
+  const { scene, targetDurSec, fps, categoryFilter, sceneIndex, category, transitionKind } = options;
   const { asset } = scene;
   const W = DEFAULT_RENDER_PROFILE.width;
   const H = DEFAULT_RENDER_PROFILE.height;
-  const totalFrames = Math.max(15, Math.ceil(targetDurSec * fps));
+  const D = Math.max(1.2, targetDurSec);
+  const totalFrames = Math.max(15, Math.ceil(D * fps));
   const motion = selectMotionPresetForScene({
     sceneIndex,
     mediaType: asset.mediaType,
     requestedEffect: asset.motionEffect,
+    category,
   });
 
+  const entryAccent =
+    transitionKind === "flash"
+      ? `fade=t=in:st=0:d=0.13:color=white,`
+      : transitionKind === "fade" || transitionKind === "dissolve"
+        ? `fade=t=in:st=0:d=0.14,`
+        : "";
+
   if (asset.mediaType === "image") {
-    // Smooth zoompan motion on scaled high-res 9:16 crop without black borders
     const zoomExpr =
       motion === "controlled_pull_out"
-        ? `max(1.0,1.12-0.12*(on/${totalFrames}))`
-        : `min(1.12,1.0+0.12*(on/${totalFrames}))`;
+        ? `max(1.0,1.14-0.14*(on/${totalFrames}))`
+        : motion === "punch_zoom"
+          ? `1.03+0.15*exp(-0.22*on)`
+          : `min(1.14,1.0+0.14*(on/${totalFrames}))`;
     const xExpr =
       motion === "subtle_pan"
-        ? `(iw-iw/zoom)*(0.35+0.30*(on/${totalFrames}))`
+        ? `(iw-iw/zoom)*(0.32+0.36*(on/${totalFrames}))`
         : `(iw-iw/zoom)/2`;
     return [
-      `scale=${Math.round(W * 1.15)}:${Math.round(H * 1.15)}:force_original_aspect_ratio=increase`,
-      `crop=${Math.round(W * 1.15)}:${Math.round(H * 1.15)}`,
+      `scale=${Math.round(W * 1.2)}:${Math.round(H * 1.2)}:force_original_aspect_ratio=increase`,
+      `crop=${Math.round(W * 1.2)}:${Math.round(H * 1.2)}`,
       `zoompan=z='${zoomExpr}':x='${xExpr}':y='(ih-ih/zoom)/2':d=${totalFrames}:s=${W}x${H}:fps=${fps}`,
-      categoryFilter,
+      `${entryAccent}${categoryFilter}`,
       `setsar=1`,
       `format=yuv420p`,
     ].join(",");
   }
 
-  // Video clip: smart aspect-ratio preserving crop (portrait preserve or focal landscape crop), ZERO stretching
+  // Video clip: animated subpixel motion via fps normalization -> smart crop -> zoompan(d=1)
   const cropXExpr = `max(0,min(iw-${W},round((iw-${W})*${asset.focalX})))`;
   const cropYExpr = `max(0,min(ih-${H},round((ih-${H})*${asset.focalY})))`;
-  const baseScale = `scale=${W}:${H}:force_original_aspect_ratio=increase`;
-  const baseCrop = `crop=${W}:${H}:x='${cropXExpr}':y='${cropYExpr}'`;
+  const dStr = D.toFixed(3);
 
-  if (motion === "slow_push_in" || motion === "punch_zoom") {
-    const maxScale = motion === "punch_zoom" ? 1.09 : 1.05;
-    return [
-      `scale=${Math.round(W * maxScale)}:${Math.round(H * maxScale)}:force_original_aspect_ratio=increase`,
-      `crop=${W}:${H}`,
-      `fps=${fps}`,
-      categoryFilter,
-      `setsar=1`,
-      `format=yuv420p`,
-    ].join(",");
+  let ptsPrefix = "";
+  let zoomPanFilter = "";
+
+  if (motion === "slow_push_in") {
+    zoomPanFilter = `,zoompan=z='min(1.12,1.0+0.12*(in/${totalFrames}))':d=1:x='(iw-iw/zoom)/2':y='(ih-ih/zoom)/2':s=${W}x${H}:fps=${fps}`;
+  } else if (motion === "controlled_pull_out") {
+    zoomPanFilter = `,zoompan=z='max(1.0,1.12-0.12*(in/${totalFrames}))':d=1:x='(iw-iw/zoom)/2':y='(ih-ih/zoom)/2':s=${W}x${H}:fps=${fps}`;
+  } else if (motion === "subtle_pan") {
+    zoomPanFilter = `,zoompan=z='1.12':d=1:x='(iw-iw/zoom)*(0.25+0.50*min(in/${totalFrames},1))':y='(ih-ih/zoom)/2':s=${W}x${H}:fps=${fps}`;
+  } else if (motion === "punch_zoom") {
+    // Exponential fast opening slam from 1.22x -> 1.03x over the first 0.45s
+    zoomPanFilter = `,zoompan=z='1.03+0.19*exp(-0.22*in)':d=1:x='(iw-iw/zoom)/2':y='(ih-ih/zoom)/2':s=${W}x${H}:fps=${fps}`;
+  } else if (motion === "speed_ramp") {
+    // Strictly monotonic CapCut-style speed ramp curve (slow intro -> rapid mid surge -> smooth slow reveal)
+    ptsPrefix = `setpts='(PTS-STARTPTS)*(0.86-0.22*sin(PI*min(T/${dStr},1)))',`;
+    zoomPanFilter = `,zoompan=z='1.02+0.17*exp(-0.18*in)+0.06*sin(PI*min(in/${totalFrames},1))':d=1:x='(iw-iw/zoom)/2':y='(ih-ih/zoom)/2':s=${W}x${H}:fps=${fps}`;
   }
 
-  return [baseScale, baseCrop, `fps=${fps}`, categoryFilter, `setsar=1`, `format=yuv420p`].join(",");
+  return [
+    `${ptsPrefix}fps=${fps}`,
+    `scale=${W}:${H}:force_original_aspect_ratio=increase`,
+    `crop=${W}:${H}:x='${cropXExpr}':y='${cropYExpr}'${zoomPanFilter}`,
+    `${entryAccent}${categoryFilter}`,
+    `setsar=1`,
+    `format=yuv420p`,
+  ].join(",");
 }
 
 async function detectLeadingBlackIntroSeconds(
@@ -168,6 +192,8 @@ async function prepareSceneClipMp4(options: {
   targetDurationSeconds: number;
   categoryFilter: string;
   sceneIndex: number;
+  category: string;
+  transitionKind: string;
 }): Promise<number> {
   const { ffmpegBin, srcPath, destPath, scene, targetDurationSeconds } = options;
   let clipDur = 0;
@@ -192,13 +218,16 @@ async function prepareSceneClipMp4(options: {
     fps: DEFAULT_RENDER_PROFILE.fps,
     categoryFilter: options.categoryFilter,
     sceneIndex: options.sceneIndex,
+    category: options.category,
+    transitionKind: options.transitionKind,
   });
 
   const args: string[] = ["-y", "-hide_banner", "-loglevel", "error"];
   if (scene.asset.mediaType === "image") {
     args.push("-loop", "1", "-t", targetDurationSeconds.toFixed(3), "-i", srcPath);
   } else {
-    if (clipDur <= 0 || clipDur < targetDurationSeconds + 0.15) {
+    // Allow extra loop margin so speed-ramped or faster scenes never run short
+    if (clipDur <= 0 || clipDur * 0.78 < targetDurationSeconds + 0.2) {
       args.push("-stream_loop", "-1");
     }
     if (startOffsetSec > 0) {
@@ -218,11 +247,15 @@ async function prepareSceneClipMp4(options: {
     "-preset",
     "veryfast",
     "-crf",
-    "16",
+    "17",
     "-pix_fmt",
     "yuv420p",
     "-r",
     String(DEFAULT_RENDER_PROFILE.fps),
+    "-video_track_timescale",
+    "90000",
+    "-threads",
+    "2",
     destPath
   );
 
@@ -483,37 +516,33 @@ export async function executeVideoRenderPipeline(options: {
       message: `4. Composing ${localSceneSources.length} smart-cropped 1080×1920 clips`,
     });
 
-    const categoryFilter = resolveCategoryColorFilter(
-      bundle.manifest.detectedCategory || bundle.manifest.category
-    );
+    const detectedCategoryLabel = bundle.manifest.detectedCategory || bundle.manifest.category;
+    const categoryFilter = resolveCategoryColorFilter(detectedCategoryLabel);
 
     const preparedScenePaths: string[] = [];
-    const preparedClipDurs: number[] = [];
     for (let i = 0; i < localSceneSources.length; i++) {
       const item = localSceneSources[i]!;
       if (await options.isCancelled?.()) {
         throw new RenderPipelineError("JOB_CANCELLED", "Render job cancelled by user.");
       }
 
-      // Add tail overlap matching exact xfade overlap (minimum 0.04s) + final scene pad so video never under-runs audio
-      const nextSceneTransition =
-        i < localSceneSources.length - 1
-          ? selectTransitionForScene({
-              sceneIndex: i,
-              transitionSuggestion: item.scene.transitionSuggestion,
+      const prevScene = i > 0 ? localSceneSources[i - 1]!.scene : null;
+      const entryTransition =
+        i === 0
+          ? { kind: "cut" as const, durationSec: 0 }
+          : selectTransitionForScene({
+              sceneIndex: i - 1,
+              transitionSuggestion: prevScene?.transitionSuggestion,
               hasWhooshAtBoundary: bundle.manifest.sfxCues.some(
-                (c) => Math.abs(c.startSeconds - item.scene.endSeconds) <= 0.45
+                (c) => prevScene && Math.abs(c.startSeconds - prevScene.endSeconds) <= 0.45
               ),
-            })
-          : { kind: "cut" as const, durationSec: 0 };
+              category: detectedCategoryLabel,
+            });
 
-      const tailBufferSec =
-        i < localSceneSources.length - 1
-          ? Math.max(0.04, nextSceneTransition.durationSec)
-          : 0.35;
+      const tailBufferSec = i === localSceneSources.length - 1 ? 0.35 : 0.0;
       const targetDur = Number((item.scene.durationSeconds + tailBufferSec).toFixed(3));
       const outClip = safeResolveWorkspacePath(tmpDir, `prep-scene-${item.scene.sceneNumber}.mp4`);
-      const actualClipDur = await prepareSceneClipMp4({
+      await prepareSceneClipMp4({
         ffmpegBin,
         srcPath: item.rawPath,
         destPath: outClip,
@@ -521,77 +550,53 @@ export async function executeVideoRenderPipeline(options: {
         targetDurationSeconds: targetDur,
         categoryFilter,
         sceneIndex: i,
+        category: detectedCategoryLabel,
+        transitionKind: entryTransition.kind,
       });
       preparedScenePaths.push(outClip);
-      preparedClipDurs.push(actualClipDur);
+      // Free /tmp disk immediately after each raw source is normalized
+      await fsp.rm(item.rawPath, { force: true }).catch(() => {});
     }
 
-    // Stitch prepared clips using exact running output duration so xfade offsets never exceed stream length
+    // Stream-copy concat demuxer keeps peak RAM < 100 MB (critical on 2 GB serverless containers)
     const stitchedVideoPath = safeResolveWorkspacePath(tmpDir, "stitched-scenes.mp4");
     if (preparedScenePaths.length === 1) {
       await fsp.copyFile(preparedScenePaths[0]!, stitchedVideoPath);
     } else {
-      const inputArgs: string[] = ["-y", "-hide_banner", "-loglevel", "error"];
-      for (const p of preparedScenePaths) {
-        inputArgs.push("-i", p);
-      }
-      const filterParts: string[] = [];
-      let currentLabel = "[0:v]";
-      let currentOutputDur = preparedClipDurs[0]!;
+      const concatListPath = safeResolveWorkspacePath(tmpDir, "concat-scenes.txt");
+      const concatTxt = preparedScenePaths
+        .map((p) => `file '${p.replace(/\\/g, "/").replace(/'/g, "'\\''")}'`)
+        .join("\n");
+      await fsp.writeFile(concatListPath, concatTxt, "utf8");
 
-      for (let i = 0; i < localSceneSources.length - 1; i++) {
-        const sc = localSceneSources[i]!.scene;
-        const tr = selectTransitionForScene({
-          sceneIndex: i,
-          transitionSuggestion: sc.transitionSuggestion,
-          hasWhooshAtBoundary: bundle.manifest.sfxCues.some(
-            (c) => Math.abs(c.startSeconds - sc.endSeconds) <= 0.45
-          ),
-        });
-        const nextClipDur = preparedClipDurs[i + 1]!;
-        const isCut = tr.kind === "cut" || tr.durationSec <= 0;
-        const rawFade = isCut ? 0.04 : tr.durationSec;
-        const fadeDur = Math.max(
-          0.04,
-          Math.min(rawFade, currentOutputDur * 0.4, nextClipDur * 0.4)
-        );
-        const offset = Math.max(0.05, Number((currentOutputDur - fadeDur).toFixed(3)));
-        const outLabel = i === localSceneSources.length - 2 ? "[v_stitched]" : `[v_x${i}]`;
-
-        filterParts.push(
-          `${currentLabel}[${i + 1}:v]xfade=transition=${
-            isCut ? "fade" : tr.kind
-          }:duration=${fadeDur.toFixed(3)}:offset=${offset.toFixed(3)}${outLabel}`
-        );
-        currentOutputDur = offset + nextClipDur;
-        currentLabel = outLabel;
-      }
-
-      inputArgs.push(
-        "-filter_complex",
-        filterParts.join(";"),
-        "-map",
-        "[v_stitched]",
-        "-t",
-        totalDuration.toFixed(3),
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-crf",
-        "16",
-        "-pix_fmt",
-        "yuv420p",
-        "-r",
-        String(DEFAULT_RENDER_PROFILE.fps),
-        stitchedVideoPath
+      await execFileAsync(
+        ffmpegBin,
+        [
+          "-y",
+          "-hide_banner",
+          "-loglevel",
+          "error",
+          "-f",
+          "concat",
+          "-safe",
+          "0",
+          "-i",
+          concatListPath,
+          "-c",
+          "copy",
+          "-t",
+          totalDuration.toFixed(3),
+          stitchedVideoPath,
+        ],
+        {
+          timeout: 60_000,
+          maxBuffer: 8 * 1024 * 1024,
+          windowsHide: true,
+        }
       );
-
-      await execFileAsync(ffmpegBin, inputArgs, {
-        timeout: 120_000,
-        maxBuffer: 8 * 1024 * 1024,
-        windowsHide: true,
-      });
+    }
+    for (const p of preparedScenePaths) {
+      await fsp.rm(p, { force: true }).catch(() => {});
     }
 
     // Safety guard: guarantee stitched video track never falls short of audio duration
@@ -689,7 +694,7 @@ export async function executeVideoRenderPipeline(options: {
       "-c:v",
       encoderInfo.encoder,
       ...(encoderInfo.encoder === "libx264"
-        ? ["-preset", "medium", "-crf", String(DEFAULT_RENDER_PROFILE.crf), "-profile:v", "high", "-level:v", "4.1"]
+        ? ["-preset", "fast", "-crf", String(DEFAULT_RENDER_PROFILE.crf), "-profile:v", "high", "-level:v", "4.1", "-threads", "2"]
         : ["-b:v", "5500k"]),
       "-maxrate",
       DEFAULT_RENDER_PROFILE.maxBitrate,
@@ -744,6 +749,47 @@ export async function executeVideoRenderPipeline(options: {
       },
     });
 
+    await Promise.all([
+      fsp.rm(stitchedVideoPath, { force: true }).catch(() => {}),
+      fsp.rm(overlayResult.movPath, { force: true }).catch(() => {}),
+      fsp.rm(preparedAudioWav, { force: true }).catch(() => {}),
+      fsp.rm(localMixPath, { force: true }).catch(() => {}),
+    ]);
+
+    // Ensure MP4 stays safely below Supabase Storage's 50 MB per-object limit when R2 isn't set
+    const encodedStat = await fsp.stat(finalMp4Path).catch(() => null);
+    if (encodedStat && encodedStat.size > 47 * 1024 * 1024) {
+      const compactPath = safeResolveWorkspacePath(tmpDir, "shortsuite-final-compact.mp4");
+      await execFileAsync(
+        ffmpegBin,
+        [
+          "-y",
+          "-hide_banner",
+          "-loglevel",
+          "error",
+          "-i",
+          finalMp4Path,
+          "-c:v",
+          "libx264",
+          "-preset",
+          "fast",
+          "-crf",
+          "23",
+          "-maxrate",
+          "4000k",
+          "-bufsize",
+          "8000k",
+          "-c:a",
+          "copy",
+          "-movflags",
+          "+faststart",
+          compactPath,
+        ],
+        { timeout: 120_000, windowsHide: true }
+      );
+      await fsp.rename(compactPath, finalMp4Path);
+    }
+
     // Extract poster thumbnail from clean hook frame
     const posterPath = safeResolveWorkspacePath(tmpDir, "poster-1080x1920.jpg");
     await execFileAsync(
@@ -793,10 +839,11 @@ export async function executeVideoRenderPipeline(options: {
       status: "uploading",
       stageStep: 8,
       progress: 94,
-      message: "8. Uploading Verified MP4 & Thumbnail to Cloudflare R2",
+      message: "8. Uploading Verified MP4 & Thumbnail to Cloud Storage",
     });
 
     const uploaded = await uploadRenderExportArtifacts({
+      supabase: options.supabase,
       userId: options.userId,
       videoId: options.videoId,
       renderJobId: options.renderJobId,

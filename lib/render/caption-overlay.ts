@@ -160,17 +160,33 @@ function drawCaptionFrameToRgba(options: {
   const globalAlpha = Math.min(1, enterProgress * 1.6) * (1 - exitProgress);
   if (globalAlpha <= 0.01) return;
 
-  const baseFontPx = Math.max(40, Math.min(82, settings.fontSizePx || spec.fontSizePx));
+  const baseFontPx = Math.round(
+    Math.max(46, Math.min(88, (settings.fontSizePx || spec.fontSizePx) * 1.12))
+  );
   const uppercase = direction === "rtl" ? false : settings.uppercase;
 
-  // Prepare words cleanly (preserve RTL punctuation + order: canvas renders RTL string nicely when measured per token)
+  // Prepare words with per-word spring pop progress for smooth bounce animation
   const displayTokens = segment.words.map((w, idx) => {
     const raw = uppercase ? w.word.toUpperCase() : w.word;
     const isActive =
       frameTimeSec >= w.startSeconds - 0.03 && frameTimeSec <= w.endSeconds + 0.08;
     const isSpoken = frameTimeSec >= w.startSeconds;
     const isHighlight = segment.highlightIndices.includes(idx) || Boolean(w.isHighlight);
-    return { text: raw, isActive, isSpoken, isHighlight, start: w.startSeconds, end: w.endSeconds, idx };
+    const wordElapsed = Math.max(0, frameTimeSec - (w.startSeconds - 0.025));
+    const popPhase = Math.min(1, wordElapsed / 0.13);
+    const wordPopFactor = isActive
+      ? 1 + (spec.activeScale - 1) * (popPhase < 0.45 ? 1.32 * (popPhase / 0.45) : 1.32 - 0.32 * ((popPhase - 0.45) / 0.55))
+      : 1.0;
+    return {
+      text: raw,
+      isActive,
+      isSpoken,
+      isHighlight,
+      wordPopFactor,
+      start: w.startSeconds,
+      end: w.endSeconds,
+      idx,
+    };
   });
 
   // Typewriter reveals characters progressively across segment
@@ -181,17 +197,17 @@ function drawCaptionFrameToRgba(options: {
       ? Math.max(1, Math.ceil((elapsed / Math.max(0.2, segDur * 0.72)) * charTotal))
       : charTotal;
 
-  // Wrap tokens into 1-2 centered lines within 920px safe width
-  const maxLineWidth = 910;
+  // Wrap tokens into 1-2 centered lines within 880px safe width
+  const maxLineWidth = 880;
   ctx.font = `${spec.fontWeight} ${baseFontPx}px ${fontFamily}`;
-  const spaceW = ctx.measureText(" ").width * 1.15;
+  const spaceW = ctx.measureText(" ").width * 1.16;
 
   const lines: Array<typeof displayTokens> = [];
   let currentLine: typeof displayTokens = [];
   let currentW = 0;
 
   for (const tok of displayTokens) {
-    const scaleFactor = tok.isActive ? spec.activeScale : 1.0;
+    const scaleFactor = tok.isActive ? tok.wordPopFactor : 1.0;
     const w = ctx.measureText(tok.text).width * scaleFactor;
     const nextW = currentLine.length === 0 ? w : currentW + spaceW + w;
     if (currentLine.length > 0 && nextW > maxLineWidth) {
@@ -259,7 +275,7 @@ function drawCaptionFrameToRgba(options: {
     ctx.font = `${spec.fontWeight} ${baseFontPx}px ${fontFamily}`;
 
     const tokenWidths = line.map((tok) => {
-      const s = tok.isActive ? spec.activeScale : 1.0;
+      const s = tok.isActive ? tok.wordPopFactor : 1.0;
       return ctx.measureText(tok.text).width * s;
     });
     const totalLineW =
@@ -286,20 +302,20 @@ function drawCaptionFrameToRgba(options: {
       }
 
       // Word stagger & split converge offsets
-      let wordAlpha = 1;
+      let wordAlpha = tok.isSpoken || tok.isActive ? 1 : 0.84;
       let wordOffsetX = 0;
       let wordOffsetY = 0;
       if (spec.entranceType === "char_stagger" || spec.entranceType === "word_reveal") {
         const delay = tok.idx * 0.045;
         const localP = Math.max(0, Math.min(1, (elapsed - delay) / Math.max(0.1, enterDur * 0.7)));
-        wordAlpha = localP;
+        wordAlpha = localP * (tok.isSpoken || tok.isActive ? 1 : 0.84);
         wordOffsetY = (1 - applyEasing(localP, "ease_out")) * 16;
       } else if (spec.entranceType === "split_entrance") {
         const side = tokIdx % 2 === 0 ? -1 : 1;
         wordOffsetX = side * (1 - easedEnter) * 42;
       }
 
-      const wordScale = tok.isActive ? spec.activeScale : 1.0;
+      const wordScale = tok.isActive ? tok.wordPopFactor : 1.0;
       const fontSizeHere = Math.round(baseFontPx * wordScale);
       const isEmphasized = tok.isActive || tok.isHighlight;
 
@@ -311,16 +327,36 @@ function drawCaptionFrameToRgba(options: {
       ctx.textAlign = "center";
       ctx.textBaseline = "alphabetic";
 
-      // Glass Light translucent rounded pill exclusively around active emphasized word
-      if (spec.id === "glass-light" && tok.isActive) {
-        const pillW = wordW + 24;
-        const pillH = Math.round(fontSizeHere * 1.15);
+      const activeAccentColor = settings.highlightColorOverride || spec.highlightColor;
+
+      // Signature frosted or high-contrast glass pill around active words on punchy/glow/glass styles
+      const usesActivePill =
+        tok.isActive &&
+        (spec.id === "glass-light" ||
+          spec.groupId === "viral-punchy" ||
+          spec.groupId === "neon-glow" ||
+          spec.id === "shani-red-glow" ||
+          spec.id === "power-punch");
+
+      if (usesActivePill) {
+        const pillPadX = spec.id === "glass-light" ? 24 : 26;
+        const pillW = Math.round(wordW + pillPadX);
+        const pillH = Math.round(fontSizeHere * 1.18);
         ctx.save();
-        ctx.fillStyle = "rgba(255, 255, 255, 0.2)";
-        ctx.strokeStyle = "rgba(255, 255, 255, 0.45)";
-        ctx.lineWidth = 1.5;
+        ctx.shadowColor = "rgba(0,0,0,0.55)";
+        ctx.shadowBlur = 16;
+        ctx.shadowOffsetY = 4;
+        ctx.fillStyle =
+          spec.id === "glass-light"
+            ? "rgba(255, 255, 255, 0.22)"
+            : "rgba(9, 13, 24, 0.76)";
+        ctx.strokeStyle =
+          spec.id === "glass-light"
+            ? "rgba(255, 255, 255, 0.55)"
+            : activeAccentColor;
+        ctx.lineWidth = spec.id === "glass-light" ? 1.8 : 2.2;
         ctx.beginPath();
-        ctx.roundRect(-pillW / 2, -fontSizeHere * 0.88, pillW, pillH, 14);
+        ctx.roundRect(-pillW / 2, -fontSizeHere * 0.9, pillW, pillH, 16);
         ctx.fill();
         ctx.stroke();
         ctx.restore();
@@ -338,27 +374,27 @@ function drawCaptionFrameToRgba(options: {
       // Outer shadow + glow setup
       const glowRadius =
         spec.glowStyle === "neon"
-          ? 18 * glowMult
+          ? 20 * glowMult
           : spec.glowStyle === "cinematic"
-            ? 14 * glowMult
+            ? 15 * glowMult
             : spec.glowStyle === "soft" || spec.glowStyle === "accent"
-              ? 10 * glowMult
+              ? 12 * glowMult
               : spec.glowStyle === "controlled"
-                ? 8 * glowMult
+                ? 9 * glowMult
                 : 0;
 
       // Primary drop shadow pass
       ctx.save();
-      ctx.shadowColor = spec.shadowColor || "rgba(0,0,0,0.88)";
-      ctx.shadowBlur = Math.round(14 * shadowMult);
+      ctx.shadowColor = spec.shadowColor || "rgba(0,0,0,0.92)";
+      ctx.shadowBlur = Math.round(18 * shadowMult);
       ctx.shadowOffsetX = 0;
-      ctx.shadowOffsetY = Math.round(5 * shadowMult);
-      ctx.fillStyle = "rgba(0,0,0,0.65)";
+      ctx.shadowOffsetY = Math.round(6 * shadowMult);
+      ctx.fillStyle = "rgba(0,0,0,0.72)";
       ctx.fillText(visibleText, 0, 0);
       ctx.restore();
 
       // Stroke pass (renders sharp dark rim cleanly behind glyphs)
-      const strokeW = Math.max(0.8, spec.strokeWidthPx * 2.2 * outlineMult);
+      const strokeW = Math.max(1.2, spec.strokeWidthPx * 2.5 * outlineMult);
       ctx.save();
       ctx.lineJoin = "round";
       ctx.lineCap = "round";
@@ -366,8 +402,6 @@ function drawCaptionFrameToRgba(options: {
       ctx.strokeStyle = parseHexOrCssColor(spec.strokeColor);
       ctx.strokeText(visibleText, 0, 0);
       ctx.restore();
-
-      const activeAccentColor = settings.highlightColorOverride || spec.highlightColor;
 
       // Glow aura pass (if glow enabled)
       if ((spec.glowColor || settings.highlightColorOverride) && glowRadius > 0.5 && isEmphasized) {
@@ -502,14 +536,18 @@ export async function renderCaptionAlphaOverlayMov(options: {
           if (seg) {
             const elapsed = t - seg.startSeconds;
             const remaining = seg.endSeconds - t;
-            const activeWordIdx = seg.words.findIndex(
+            const activeWord = seg.words.find(
               (w) => t >= w.startSeconds - 0.03 && t <= w.endSeconds + 0.08
             );
+            const activeWordIdx = activeWord ? seg.words.indexOf(activeWord) : -1;
             const isEntering = elapsed <= (spec.durationMs / 1000) * 1.4;
             const isExiting = remaining <= 0.18;
+            const isWordPopping =
+              activeWord !== undefined && t - (activeWord.startSeconds - 0.025) <= 0.135;
             const needsFineTick =
               isEntering ||
               isExiting ||
+              isWordPopping ||
               spec.entranceType === "typewriter" ||
               spec.highlightMode === "sweep";
             frameKey = needsFineTick

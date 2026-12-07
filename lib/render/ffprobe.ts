@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
+import { createRequire } from "node:module";
 import path from "node:path";
 import { promisify } from "node:util";
 import { resolveFfmpegBinary } from "@/lib/render/profiles";
@@ -58,20 +59,45 @@ export interface FfprobeVerificationReport {
   rawFfprobe: FfprobeRawJson;
 }
 
+let cachedFfprobePath: string | null = null;
+
 export function resolveFfprobeBinary(): string {
+  if (cachedFfprobePath) return cachedFfprobePath;
+
   const explicit = process.env.FFPROBE_PATH?.trim();
-  if (explicit) return explicit;
+  if (explicit && (!path.isAbsolute(explicit) || fs.existsSync(/*turbopackIgnore: true*/ explicit))) {
+    cachedFfprobePath = explicit;
+    return explicit;
+  }
+
+  try {
+    const req = createRequire(/*turbopackIgnore: true*/ path.join(process.cwd(), "package.json"));
+    const installer = req("@ffprobe-installer/ffprobe") as { path?: string };
+    if (installer?.path && fs.existsSync(/*turbopackIgnore: true*/ installer.path)) {
+      cachedFfprobePath = installer.path;
+      return installer.path;
+    }
+  } catch {
+    // Fall through
+  }
+
   const ffmpegBin = resolveFfmpegBinary();
   if (ffmpegBin.toLowerCase().endsWith("ffmpeg.exe")) {
     const sibling = `${ffmpegBin.slice(0, -10)}ffprobe.exe`;
-    if (fs.existsSync(sibling)) return sibling;
+    if (fs.existsSync(/*turbopackIgnore: true*/ sibling)) {
+      cachedFfprobePath = sibling;
+      return sibling;
+    }
   } else if (ffmpegBin !== "ffmpeg") {
     const sibling = path.join(path.dirname(ffmpegBin), "ffprobe");
-    if (fs.existsSync(sibling)) return sibling;
+    if (fs.existsSync(/*turbopackIgnore: true*/ sibling)) {
+      cachedFfprobePath = sibling;
+      return sibling;
+    }
   }
-  const winUserSibling = "C:\\Users\\salma\\.local\\bin\\ffprobe.exe";
-  if (fs.existsSync(winUserSibling)) return winUserSibling;
-  return "ffprobe";
+
+  cachedFfprobePath = "ffprobe";
+  return cachedFfprobePath;
 }
 
 function parseFrameRate(rateStr: string | undefined): number {

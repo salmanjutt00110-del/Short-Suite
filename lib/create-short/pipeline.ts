@@ -752,7 +752,7 @@ export async function runCreateShortBackgroundPipeline(options: {
 
     const r2Val = validateR2Configuration();
     const hasStorageTarget =
-      r2Val.configured || process.env.SHORTSUITE_ALLOW_LOCAL_EXPORT_STAGING === "true";
+      r2Val.configured || Boolean(supabase) || process.env.SHORTSUITE_ALLOW_LOCAL_EXPORT_STAGING === "true";
 
     if (!hasStorageTarget) {
       throw new Error(

@@ -9,6 +9,8 @@ import { checkRateLimit } from "@/lib/security/rate-limit";
 import { sanitizeLogMessage } from "@/lib/security/redaction";
 import type { AudioAssetRow, Json, VideoSfxCueRow } from "@/types/database";
 
+export const maxDuration = 120;
+
 export async function POST(request: NextRequest) {
   const auth = await requireApiAuth(request);
   if (!auth.ok) return auth.response;

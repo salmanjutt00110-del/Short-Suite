@@ -55,6 +55,10 @@ export function inferCategoryAndBriefHeuristic(options: {
     /(podcast|interview|founder|mindset shift|habit|creator|unpopular opinion|conversation|advice|microphone)/.test(
       combined
     );
+  const matchesAesthetic =
+    /(aesthetic|minimal|calm|rain|night drive|sunset|lofi|serene|peaceful|solitude|vibes)/.test(
+      combined
+    );
   const matchesTech =
     /(ai|artificial intelligence|software|robot|quantum|future|cyber|chip|algorithm|smartphone|code)/.test(
       combined
@@ -63,6 +67,34 @@ export function inferCategoryAndBriefHeuristic(options: {
     /(gym|barbell|workout|5 am|5am|discipline|athlete|running|train|sweat|weightlift|fitness|muscles|morning)/.test(
       combined
     );
+
+  if (!explicitOverride && matchesAesthetic && !matchesSpace && !matchesLuxuryCars) {
+    return {
+      detected_category: "aesthetic_cinematic",
+      detected_category_label: "Aesthetic Visual Mood",
+      mapped_preset_id: "podcast-viral",
+      primary_subject: "Atmospheric late-night & rain-soaked minimalist visuals",
+      secondary_subjects: ["rain window", "city neon puddle", "sunset ocean", "minimal interior"],
+      narrative_theme: "Calm visual stillness, reflection, and quiet luxury aesthetics",
+      emotional_tone: "Hypnotic, serene & atmospheric",
+      visual_mood: "dreamy_minimal_aesthetic",
+      lighting_direction: "Soft diffused twilight glow and glossy rain reflections",
+      color_palette: ["midnight_blue", "warm_amber", "soft_ivory", "charcoal"],
+      environment: "Rainy city night, quiet minimalist apartment, misty coastline",
+      camera_style: "Silky slow tracking shots and shallow depth-of-field bokeh",
+      action_type: "drifting rain, glowing reflections, calm solitude",
+      visual_pacing: "Atmospheric smooth cuts (3.8–4.8s)",
+      footage_preferences: [
+        "rainy city lights bokeh night",
+        "ocean waves sunset golden hour",
+        "aesthetic minimalist window morning light",
+        "night drive city lights slow motion",
+        "coffee steam rainy window aesthetic",
+      ],
+      caption_recommendation: "cinematic-wordflow",
+      inference_source: "heuristic_fallback",
+    };
+  }
 
   if (
     explicitOverride === "space-documentary" ||

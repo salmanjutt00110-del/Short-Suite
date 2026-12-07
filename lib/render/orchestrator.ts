@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { after } from "next/server";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { tryCreateAdminSupabaseClient } from "@/lib/supabase/admin";
 import type { RenderProgressEvent } from "@/lib/render/compositor";
@@ -52,13 +53,25 @@ function enqueueLocalWorker(renderId: string, jobFn: () => Promise<void>) {
     while (localWorkersRunning < MAX_LOCAL_WORKERS && pendingLocalQueue.length > 0) {
       const next = pendingLocalQueue.shift()!;
       localWorkersRunning++;
-      void next.jobFn().finally(() => {
-        localWorkersRunning--;
-        pump();
-      });
+      const runTask = () =>
+        next.jobFn().finally(() => {
+          localWorkersRunning--;
+          pump();
+        });
+      try {
+        after(() => runTask());
+      } catch {
+        setImmediate(() => void runTask());
+      }
     }
   };
-  setImmediate(pump);
+  try {
+    after(() => {
+      pump();
+    });
+  } catch {
+    setImmediate(pump);
+  }
 }
 
 export function getCloudRunWorkerConfig(): { url: string; secret: string } | null {
@@ -394,7 +407,12 @@ export async function runRenderJobLifecycle(options: {
               user_id: options.userId,
               video_id: options.videoId,
               asset_type: "final_export",
-              source: result.storageBackend === "r2" ? "r2_storage" : "ffmpeg_render",
+              source:
+                result.storageBackend === "r2"
+                  ? "r2_storage"
+                  : result.storageBackend === "supabase_storage"
+                    ? "supabase_storage"
+                    : "ffmpeg_render",
               storage_bucket: result.bucket,
               storage_path: result.mp4ObjectKey,
               width: result.verification.width,
@@ -593,7 +611,8 @@ export async function createAndDispatchRenderJob(options: {
     options.allowLocalStagingFallback ||
     process.env.SHORTSUITE_ALLOW_LOCAL_EXPORT_STAGING === "true";
   const r2Check = validateR2Configuration();
-  if (!r2Check.configured && !allowLocal) {
+  const hasSupabaseExportVault = Boolean(client);
+  if (!r2Check.configured && !hasSupabaseExportVault && !allowLocal) {
     throw new RenderPipelineError(
       "R2_UPLOAD_FAILED",
       `Cloudflare R2 credentials (${r2Check.missingVariables.join(", ")}) are not configured yet.`,
@@ -727,7 +746,7 @@ export async function createAndDispatchRenderJob(options: {
         fps: DEFAULT_RENDER_PROFILE.fps,
         video_codec: DEFAULT_RENDER_PROFILE.videoCodec,
         audio_codec: DEFAULT_RENDER_PROFILE.audioCodec,
-        storage_backend: isR2Configured() ? "r2" : "local_qa_staging",
+        storage_backend: isR2Configured() ? "r2" : "supabase_storage",
         quota_reserved: true,
         quota_refunded: false,
         verification_status: "pending",

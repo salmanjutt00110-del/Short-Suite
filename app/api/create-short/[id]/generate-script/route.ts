@@ -12,6 +12,8 @@ import { checkRateLimit } from "@/lib/security/rate-limit";
 import { sanitizeLogMessage } from "@/lib/security/redaction";
 import type { Json, VideoRow } from "@/types/database";
 
+export const maxDuration = 120;
+
 const GenerateShortScriptBodySchema = z
   .object({
     topic: z.string().trim().min(6).max(500).optional(),

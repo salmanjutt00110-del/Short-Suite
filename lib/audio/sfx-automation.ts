@@ -135,7 +135,10 @@ function findSceneStartTimes(
 
 function chooseDomainProfile(category: string, sceneContext: string) {
   const combined = `${category} ${sceneContext}`.toLowerCase();
-  if (/(luxury|car|supercar|automotive|watch)/.test(combined)) return "luxury";
+  if (/(luxury|car|supercar|automotive|watch|racing|porsche|ferrari|lamborghini)/.test(combined)) {
+    return "luxury";
+  }
+  if (/(aesthetic|minimal|calm|lofi|dreamy|serene|peace)/.test(combined)) return "aesthetic";
   if (/(tech|ai|cyber|future|robot|software|code)/.test(combined)) return "technology";
   if (/(space|cosmos|planet|galaxy|star|black hole|documentary)/.test(combined)) return "space";
   if (/(podcast|emotional|mindset|heart|history|story)/.test(combined)) return "emotional";
@@ -147,6 +150,8 @@ function chooseHookSfx(domain: string): SfxKey {
   switch (domain) {
     case "luxury":
       return "engine-accent";
+    case "aesthetic":
+      return "elegant-sparkle";
     case "technology":
       return "electronic-pulse";
     case "space":
@@ -166,7 +171,9 @@ function chooseTransitionSfx(domain: string, transitionHint: string | null | und
   if (/glitch|cyber|tech/.test(hint)) return "digital-glitch";
   switch (domain) {
     case "luxury":
-      return index % 2 === 0 ? "premium-transition" : "subtle-metallic-hit";
+      return index % 3 === 0 ? "engine-accent" : index % 2 === 0 ? "premium-transition" : "subtle-metallic-hit";
+    case "aesthetic":
+      return index % 2 === 0 ? "soft-transition" : "soft-piano-accent";
     case "technology":
       return index % 2 === 0 ? "futuristic-sweep" : "data-transition";
     case "emotional":
