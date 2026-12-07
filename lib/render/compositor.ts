@@ -131,6 +131,35 @@ function buildSmartCropFilter(options: {
   return [baseScale, baseCrop, `fps=${fps}`, categoryFilter, `setsar=1`, `format=yuv420p`].join(",");
 }
 
+async function detectLeadingBlackIntroSeconds(
+  ffmpegBin: string,
+  srcPath: string
+): Promise<number> {
+  try {
+    const { stderr } = await execFileAsync(
+      ffmpegBin,
+      [
+        "-hide_banner",
+        "-t",
+        "4",
+        "-i",
+        srcPath,
+        "-vf",
+        "blackdetect=d=0.35:pix_th=0.08",
+        "-f",
+        "null",
+        "-",
+      ],
+      { timeout: 10_000, maxBuffer: 2 * 1024 * 1024, windowsHide: true }
+    );
+    const match = stderr.match(/black_start:\s*0(?:\.0+)?\s+black_end:\s*([\d.]+)/);
+    const endSec = match ? Number(match[1]) : 0;
+    return Number.isFinite(endSec) && endSec >= 0.35 ? Math.min(3.5, endSec + 0.08) : 0;
+  } catch {
+    return 0;
+  }
+}
+
 async function prepareSceneClipMp4(options: {
   ffmpegBin: string;
   srcPath: string;
@@ -142,12 +171,19 @@ async function prepareSceneClipMp4(options: {
 }): Promise<number> {
   const { ffmpegBin, srcPath, destPath, scene, targetDurationSeconds } = options;
   let clipDur = 0;
+  let startOffsetSec = 0;
 
   if (scene.asset.mediaType === "video") {
     const probed = await probeMediaFile(srcPath).catch(() => null);
     const vStream = probed?.streams?.find((s) => s.codec_type === "video");
     const parsedDur = Number(probed?.format?.duration || vStream?.duration || 0);
     clipDur = Number.isFinite(parsedDur) ? parsedDur : 0;
+
+    const leadingBlack = await detectLeadingBlackIntroSeconds(ffmpegBin, srcPath);
+    if (leadingBlack > 0 && clipDur > leadingBlack + 1.2) {
+      startOffsetSec = Number(leadingBlack.toFixed(2));
+      clipDur = Math.max(0, clipDur - startOffsetSec);
+    }
   }
 
   const filterChain = buildSmartCropFilter({
@@ -164,6 +200,9 @@ async function prepareSceneClipMp4(options: {
   } else {
     if (clipDur <= 0 || clipDur < targetDurationSeconds + 0.15) {
       args.push("-stream_loop", "-1");
+    }
+    if (startOffsetSec > 0) {
+      args.push("-ss", startOffsetSec.toFixed(2));
     }
     args.push("-i", srcPath);
   }

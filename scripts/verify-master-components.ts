@@ -149,7 +149,9 @@ async function main() {
     for (let i = 0; i < 20; i++) {
       await new Promise((r) => setTimeout(r, 500));
       try {
-        const res = await fetch(`http://127.0.0.1:${workerPort}/health`);
+        const res = await fetch(`http://127.0.0.1:${workerPort}/health`, {
+          headers: { Authorization: `Bearer ${workerSecret}` },
+        });
         if (res.ok) {
           healthJson = (await res.json()) as Record<string, unknown>;
           break;

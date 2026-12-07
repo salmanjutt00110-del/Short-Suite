@@ -8,7 +8,7 @@ export async function GET() {
     {
       ok: true,
       service: "shortsuite-api",
-      phase: "phase-05-voice-and-alignment",
+      phase: "phase-07-production",
       ...diagnostic,
     },
     { status: 200 }

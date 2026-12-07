@@ -210,8 +210,10 @@ async function synthesizeViaExternalWorker(options: {
   const worker = getVoiceWorkerConfig();
   if (!worker) return null;
 
+  const effectiveTimeout =
+    process.env.VERCEL === "1" ? Math.min(options.timeoutMs, 48_000) : options.timeoutMs;
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), options.timeoutMs);
+  const timeout = setTimeout(() => controller.abort(), effectiveTimeout);
 
   try {
     const headers: Record<string, string> = { "Content-Type": "application/json" };

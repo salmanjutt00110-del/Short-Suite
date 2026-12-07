@@ -120,7 +120,7 @@ async function analyzeAudioAndBlackFrames(
         "-i",
         filePath,
         "-vf",
-        "blackdetect=d=0.6:pix_th=0.10",
+        "blackdetect=d=0.6:pix_th=0.04:pic_th=0.99",
         "-af",
         "volumedetect",
         "-f",

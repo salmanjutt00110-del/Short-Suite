@@ -1,0 +1,53 @@
+# Environment files & local credentials (anywhere in tree)
+.env
+.env.*
+**/.env
+**/.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*credentials*.json
+*service-account*.json
+*secret*.json
+
+# Dependencies, build caches & local exports
+node_modules/
+**/node_modules/
+/.next/
+/.vercel/
+/.git/
+/.github/
+/tsconfig.tsbuildinfo
+/.shortsuite-local-exports/
+
+# Logs, OS metadata & temporary files
+*.log
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+.DS_Store
+Thumbs.db
+/tmp/
+/temp/
+/.tmp/
+
+# Generated test videos & scratch media
+*.mp4
+*.mov
+*.avi
+*.mkv
+*.webm
+/e2e-*
+/qa-*
+
+# Repo-root web routes, docs, DB migrations & dev scripts (keep lib/supabase/** intact)
+/app/
+/components/
+/docs/
+/supabase/
+/database/
+/scripts/
+/logo.png
+/shortsuite-a-to-z-guide.pdf

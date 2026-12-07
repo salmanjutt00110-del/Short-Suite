@@ -3,17 +3,24 @@ kind: Service
 metadata:
   name: shortsuite-render-worker
   annotations:
-    run.googleapis.com/ingress: internal-and-cloud-load-balancing
+    # Public HTTPS ingress is required so Vercel Serverless can reach Cloud Run;
+    # every protected endpoint (/synthesize, /produce, /render) enforces constant-time
+    # CLOUD_RUN_API_SECRET Bearer authentication and /health exposes zero sensitive data.
+    run.googleapis.com/ingress: all
 spec:
   template:
     metadata:
       annotations:
         autoscaling.knative.dev/minScale: "0"
         autoscaling.knative.dev/maxScale: "5"
+        # Async /produce and /render endpoints return HTTP 202 before FFmpeg/TTS work completes;
+        # always-on CPU while an instance is active prevents Cloud Run from throttling background renders.
+        run.googleapis.com/cpu-throttling: "false"
     spec:
       containerConcurrency: 2
       timeoutSeconds: 900
       containers:
+        # REPLACE REGION & PROJECT_ID before deploying
         - image: REGION-docker.pkg.dev/PROJECT_ID/shortsuite/render-worker:latest
           ports:
             - containerPort: 8080
@@ -22,16 +29,77 @@ spec:
               cpu: "4"
               memory: 4Gi
           env:
+            # Public / Non-Secret Runtime Config
+            - name: NODE_ENV
+              value: production
             - name: MAX_CONCURRENT_RENDERS
+              value: "2"
+            - name: MAX_LOCAL_RENDER_CONCURRENCY
               value: "2"
             - name: SHORTSUITE_FORCE_CPU_ENCODER
               value: "true"
+            - name: FFMPEG_PATH
+              value: ffmpeg
+            - name: FFPROBE_PATH
+              value: ffprobe
+            - name: PYTHON_BINARY
+              value: /opt/edge-tts-venv/bin/python3
+            - name: HF_HOME
+              value: /tmp/hf-cache
             - name: R2_BUCKET_NAME
               value: shortsuite-exports
-            # Configure secrets in Google Secret Manager before deploying:
-            # NEXT_PUBLIC_SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, R2_ACCOUNT_ID,
-            # R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, CLOUD_RUN_API_SECRET,
-            # GEMINI_API_KEY, GROQ_API_KEY, PIXABAY_API_KEY, UNSPLASH_ACCESS_KEY
+            # REPLACE with your public Supabase project URL & anon key before applying YAML
+            - name: NEXT_PUBLIC_SUPABASE_URL
+              value: https://your-project-ref.supabase.co
+            - name: NEXT_PUBLIC_SUPABASE_ANON_KEY
+              value: your-supabase-anon-key
+
+            # Private Credentials Injected via Google Secret Manager (Never Hardcoded)
+            - name: SUPABASE_SERVICE_ROLE_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: shortsuite-supabase-service-role-key
+                  key: latest
+            - name: CLOUD_RUN_API_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: shortsuite-cloud-run-api-secret
+                  key: latest
+            - name: R2_ACCOUNT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: shortsuite-r2-account-id
+                  key: latest
+            - name: R2_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: shortsuite-r2-access-key-id
+                  key: latest
+            - name: R2_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: shortsuite-r2-secret-access-key
+                  key: latest
+            - name: GEMINI_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: shortsuite-gemini-api-key
+                  key: latest
+            - name: GROQ_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: shortsuite-groq-api-key
+                  key: latest
+            - name: PIXABAY_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: shortsuite-pixabay-api-key
+                  key: latest
+            - name: UNSPLASH_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: shortsuite-unsplash-access-key
+                  key: latest
           startupProbe:
             httpGet:
               path: /health

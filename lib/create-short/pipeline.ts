@@ -134,6 +134,39 @@ export async function runCreateShortBackgroundPipeline(options: {
   const { supabase, userId, videoId, jobId } = options;
 
   try {
+    // DB-level lock check so multiple Cloud Run workers cannot execute the same production job twice
+    const { data: jobRow } = await supabase
+      .from("generation_jobs")
+      .select("status, stage_telemetry")
+      .eq("id", jobId)
+      .eq("user_id", userId)
+      .maybeSingle();
+
+    if (!jobRow || ["completed", "cancelled"].includes(jobRow.status)) {
+      return;
+    }
+    const existingTel =
+      jobRow.stage_telemetry &&
+      typeof jobRow.stage_telemetry === "object" &&
+      !Array.isArray(jobRow.stage_telemetry)
+        ? (jobRow.stage_telemetry as Record<string, unknown>)
+        : {};
+    const lockTs =
+      typeof existingTel.workerLockedAt === "string"
+        ? new Date(existingTel.workerLockedAt).getTime()
+        : 0;
+    if (lockTs > 0 && Date.now() - lockTs < 10 * 60_000) {
+      return;
+    }
+
+    await supabase
+      .from("generation_jobs")
+      .update({
+        stage_telemetry: { ...existingTel, workerLockedAt: startedAtIso } as unknown as Json,
+      })
+      .eq("id", jobId)
+      .eq("user_id", userId);
+
     const { data: videoData } = await supabase
       .from("videos")
       .select("*")
@@ -710,7 +743,11 @@ export async function runCreateShortBackgroundPipeline(options: {
       clipCount: scenes.length,
       captionStyleId: captionSpec.id,
       startedAtIso,
-      telemetry: { packageId: pkgRow.id, matchedScenes: scenes.filter((s) => s.selected_media_asset_id).length },
+      telemetry: {
+        workerLockedAt: startedAtIso,
+        packageId: pkgRow.id,
+        matchedScenes: scenes.filter((s) => s.selected_media_asset_id).length,
+      },
     });
 
     const r2Val = validateR2Configuration();

@@ -3,6 +3,7 @@ import { requireApiAuth } from "@/lib/auth/session";
 import { isValidUuid } from "@/lib/auth/validation";
 import { ACTIVE_PIPELINE_JOB_STATUSES, ACTIVE_RENDER_STATUSES } from "@/lib/create-short/dispatch";
 import { cancelRenderJob } from "@/lib/render/orchestrator";
+import { tryCreateAdminSupabaseClient } from "@/lib/supabase/admin";
 
 export async function POST(
   request: NextRequest,
@@ -43,10 +44,11 @@ export async function POST(
   }
 
   const nowIso = new Date().toISOString();
+  const mutateClient = tryCreateAdminSupabaseClient() ?? auth.supabase;
 
   if (jobsData && jobsData.length > 0) {
     await Promise.all([
-      auth.supabase
+      mutateClient
         .from("generation_jobs")
         .update({
           status: "cancelled",
@@ -66,14 +68,14 @@ export async function POST(
   if (rendersData && rendersData.length > 0) {
     for (const r of rendersData) {
       try {
-        await cancelRenderJob({ supabase: auth.supabase, userId: auth.user.id, renderId: r.id });
+        await cancelRenderJob({ supabase: mutateClient, userId: auth.user.id, renderId: r.id });
       } catch {
         // Ignore if already terminal
       }
     }
   }
 
-  await auth.supabase
+  await mutateClient
     .from("videos")
     .update({
       production_stage: "cancelled",

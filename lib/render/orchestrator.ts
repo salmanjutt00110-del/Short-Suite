@@ -30,17 +30,29 @@ function resolveRenderClient(passed?: SupabaseClient<Database>): {
 }
 
 const activeLocalRenderIds = new Set<string>();
-const pendingLocalQueue: Array<() => Promise<void>> = [];
+const pendingLocalQueue: Array<{ renderId: string; jobFn: () => Promise<void> }> = [];
 let localWorkersRunning = 0;
-const MAX_LOCAL_WORKERS = Number(process.env.MAX_LOCAL_RENDER_CONCURRENCY || "1");
+const MAX_LOCAL_WORKERS = Math.max(
+  1,
+  Number(process.env.MAX_LOCAL_RENDER_CONCURRENCY || process.env.MAX_CONCURRENT_RENDERS || "1")
+);
 
-function enqueueLocalWorker(jobFn: () => Promise<void>) {
-  pendingLocalQueue.push(jobFn);
+export function getActiveLocalRenderIds(): string[] {
+  return Array.from(
+    new Set([
+      ...activeLocalRenderIds,
+      ...pendingLocalQueue.map((item) => item.renderId),
+    ])
+  );
+}
+
+function enqueueLocalWorker(renderId: string, jobFn: () => Promise<void>) {
+  pendingLocalQueue.push({ renderId, jobFn });
   const pump = () => {
     while (localWorkersRunning < MAX_LOCAL_WORKERS && pendingLocalQueue.length > 0) {
       const next = pendingLocalQueue.shift()!;
       localWorkersRunning++;
-      void next().finally(() => {
+      void next.jobFn().finally(() => {
         localWorkersRunning--;
         pump();
       });
@@ -61,6 +73,56 @@ export function getCloudRunWorkerConfig(): { url: string; secret: string } | nul
     return null;
   }
   return { url: url.replace(/\/+$/, ""), secret };
+}
+
+/**
+ * Dispatches an authenticated request to the Cloud Run worker with safe cold-start headroom
+ * and 1 idempotent retry only on 429/503/network errors (never retrying 400/401/403).
+ */
+export async function dispatchToCloudRunWorker(options: {
+  worker: { url: string; secret: string };
+  pathname: "/render" | "/produce";
+  payload: Record<string, unknown>;
+  timeoutMs?: number;
+}): Promise<void> {
+  const timeoutMs = options.timeoutMs ?? 18_000;
+  let lastError: Error | null = null;
+
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const res = await fetch(`${options.worker.url}${options.pathname}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${options.worker.secret}`,
+        },
+        body: JSON.stringify(options.payload),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+
+      if (res.ok) return;
+
+      const errText = await res.text().catch(() => "");
+      const err = new Error(
+        `Cloud Run worker rejected ${options.pathname} (HTTP ${res.status})${errText ? `: ${errText.slice(0, 140)}` : ""}`
+      );
+      if (res.status !== 429 && res.status !== 503) {
+        throw err;
+      }
+      lastError = err;
+    } catch (err) {
+      lastError = err instanceof Error ? err : new Error("Cloud Run worker unreachable.");
+      if (lastError.message.includes("HTTP 40")) {
+        throw lastError;
+      }
+    }
+
+    if (attempt < 2) {
+      await new Promise((r) => setTimeout(r, 1200));
+    }
+  }
+
+  throw lastError ?? new Error("Cloud Run worker dispatch failed.");
 }
 
 async function appendRenderLog(options: {
@@ -126,32 +188,51 @@ export async function runRenderJobLifecycle(options: {
   const { client, isAdmin } = resolveRenderClient(options.supabase);
 
   try {
-    // Distributed worker lock check: prevent two Cloud Run / local workers running the same render simultaneously
+    // Distributed worker lock & ownership check: prevent two Cloud Run / local workers running the same render simultaneously
     const { data: lockRow } = await client
       .from("video_renders")
       .select("status, locked_at, max_retries")
       .eq("id", options.renderId)
+      .eq("user_id", options.userId)
+      .eq("video_id", options.videoId)
+      .eq("package_id", options.packageId)
+      .eq("render_job_id", options.renderJobId)
       .maybeSingle();
 
-    if (lockRow) {
-      if (["completed", "cancelled", "expired"].includes(lockRow.status)) {
+    if (!lockRow) {
+      return;
+    }
+
+    if (["completed", "cancelled", "expired"].includes(lockRow.status)) {
+      return;
+    }
+    if (lockRow.locked_at && lockRow.status !== "queued" && lockRow.status !== "pending") {
+      const lockAgeMs = Date.now() - new Date(lockRow.locked_at).getTime();
+      if (Number.isFinite(lockAgeMs) && lockAgeMs < 8 * 60_000) {
         return;
-      }
-      if (lockRow.locked_at && lockRow.status !== "queued" && lockRow.status !== "pending") {
-        const lockAgeMs = Date.now() - new Date(lockRow.locked_at).getTime();
-        if (Number.isFinite(lockAgeMs) && lockAgeMs < 8 * 60_000) {
-          return;
-        }
       }
     }
 
     const startedAt = new Date().toISOString();
     if (isAdmin) {
+      const staleCutoff = new Date(Date.now() - 8 * 60_000).toISOString();
+      const { data: claimed } = await client
+        .from("video_renders")
+        .update({ status: "preparing", stage_step: 1, progress: 5, started_at: startedAt, locked_at: startedAt })
+        .eq("id", options.renderId)
+        .eq("user_id", options.userId)
+        .eq("video_id", options.videoId)
+        .eq("package_id", options.packageId)
+        .eq("render_job_id", options.renderJobId)
+        .not("status", "in", "(completed,cancelled,expired)")
+        .or(`locked_at.is.null,status.in.(queued,pending),locked_at.lt.${staleCutoff}`)
+        .select("id");
+
+      if (!claimed || claimed.length === 0) {
+        return;
+      }
+
       await Promise.all([
-        client
-          .from("video_renders")
-          .update({ status: "preparing", stage_step: 1, progress: 5, started_at: startedAt, locked_at: startedAt })
-          .eq("id", options.renderId),
         client
           .from("generation_jobs")
           .update({
@@ -689,24 +770,17 @@ export async function createAndDispatchRenderJob(options: {
 
   if (cloudRunCfg) {
     try {
-      const dispatchRes = await fetch(`${cloudRunCfg.url}/render`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${cloudRunCfg.secret}`,
-        },
-        body: JSON.stringify({
+      await dispatchToCloudRunWorker({
+        worker: cloudRunCfg,
+        pathname: "/render",
+        payload: {
           renderId: renderRow.id,
           renderJobId: jobRow.id,
           userId: options.userId,
           videoId: bundle.video.id,
           packageId: bundle.pkg.id,
-        }),
-        signal: AbortSignal.timeout(12_000),
+        },
       });
-      if (!dispatchRes.ok) {
-        throw new Error(`Cloud Run worker rejected dispatch (HTTP ${dispatchRes.status})`);
-      }
     } catch (dispatchErr) {
       await safelyRefundCreditIfNeeded({ client, isAdmin, renderId: renderRow.id });
       const errMsg = sanitizeLogMessage(
@@ -741,7 +815,7 @@ export async function createAndDispatchRenderJob(options: {
       throw new RenderPipelineError("FFMPEG_FAILED", errMsg, { httpStatus: 502 });
     }
   } else {
-    enqueueLocalWorker(() =>
+    enqueueLocalWorker(renderRow.id, () =>
       runRenderJobLifecycle({
         supabase: client,
         renderId: renderRow!.id,

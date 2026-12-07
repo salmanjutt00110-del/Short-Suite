@@ -3,7 +3,7 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import { resolveCaptionStyleSpec } from "@/config/captions";
 import { runCreateShortBackgroundPipeline } from "@/lib/create-short/pipeline";
 import { computeBackendProductionEta, type RealTimeEtaEstimate } from "@/lib/render/eta";
-import { getCloudRunWorkerConfig } from "@/lib/render/orchestrator";
+import { dispatchToCloudRunWorker, getCloudRunWorkerConfig } from "@/lib/render/orchestrator";
 import { validateR2Configuration } from "@/lib/render/r2-storage";
 import { isExportExpired } from "@/lib/render/retention";
 import { tryCreateAdminSupabaseClient } from "@/lib/supabase/admin";
@@ -39,6 +39,16 @@ export const ACTIVE_RENDER_STATUSES = [
   "verifying",
   "uploading",
 ] as const;
+
+function isStaleBackgroundRecord(
+  record: { updated_at?: string | null; started_at?: string | null; created_at?: string | null },
+  thresholdMs: number
+): boolean {
+  const refIso = record.updated_at ?? record.started_at ?? record.created_at;
+  if (!refIso) return false;
+  const ts = new Date(refIso).getTime();
+  return Number.isFinite(ts) && Date.now() - ts > thresholdMs;
+}
 
 export async function resolveWorkerSupabaseClient(
   request: NextRequest,
@@ -133,49 +143,36 @@ export async function enqueueCreateShortProductionJob(options: {
   const latestJob = (latestJobs?.[0] as GenerationJobRow | undefined) ?? null;
   const latestRender = (latestRenders?.[0] as VideoRenderRow | undefined) ?? null;
 
-  // Idempotency guard: avoid spawning duplicate jobs on double-click or page reload
+  const workerClient = await resolveWorkerSupabaseClient(request, supabase);
+  if (!workerClient) {
+    return {
+      ok: false,
+      httpStatus: 500,
+      error: "Unable to initialize authenticated background worker session.",
+    };
+  }
+
+  const jobStaleWindowMs = mode === "retry" ? 3 * 60_000 : 12 * 60_000;
+
+  // Idempotency guard: avoid spawning duplicate jobs on double-click or page reload,
+  // while cleanly recovering orphaned jobs that timed out without reaching a terminal state.
   if (
     latestJob &&
     ACTIVE_PIPELINE_JOB_STATUSES.includes(
       latestJob.status as (typeof ACTIVE_PIPELINE_JOB_STATUSES)[number]
     )
   ) {
-    const eta = await computeBackendProductionEta({
-      supabase,
-      userId,
-      targetDurationSeconds: Number(video.duration || 40),
-      clipCount: sceneCount,
-      captionStyleId: resolveCaptionStyleSpec(video.caption_preference || "kinetic-pro").id,
-      currentStage: video.production_stage || "preparing",
-      progress: latestJob.progress,
-      startedAtIso: latestJob.started_at,
-    });
-    return {
-      ok: true,
-      created: false,
-      alreadyRunning: true,
-      job: latestJob,
-      eta,
-    };
-  }
-
-  if (
-    latestRender &&
-    ACTIVE_RENDER_STATUSES.includes(latestRender.status as (typeof ACTIVE_RENDER_STATUSES)[number])
-  ) {
-    const eta = await computeBackendProductionEta({
-      supabase,
-      userId,
-      targetDurationSeconds: Number(video.duration || 40),
-      clipCount: sceneCount,
-      captionStyleId: resolveCaptionStyleSpec(video.caption_preference || "kinetic-pro").id,
-      currentStage: latestRender.status,
-      progress: latestRender.progress,
-      startedAtIso: latestRender.started_at ?? latestRender.created_at,
-      activeRenderTelemetry: (latestRender.telemetry as Record<string, unknown> | null) ?? null,
-    });
-
-    if (latestJob) {
+    if (!isStaleBackgroundRecord(latestJob, jobStaleWindowMs)) {
+      const eta = await computeBackendProductionEta({
+        supabase,
+        userId,
+        targetDurationSeconds: Number(video.duration || 40),
+        clipCount: sceneCount,
+        captionStyleId: resolveCaptionStyleSpec(video.caption_preference || "kinetic-pro").id,
+        currentStage: video.production_stage || "preparing",
+        progress: latestJob.progress,
+        startedAtIso: latestJob.started_at,
+      });
       return {
         ok: true,
         created: false,
@@ -184,15 +181,68 @@ export async function enqueueCreateShortProductionJob(options: {
         eta,
       };
     }
+
+    await workerClient
+      .from("generation_jobs")
+      .update({
+        status: "failed",
+        error_message: "Previous background run timed out before finishing — resuming from saved assets.",
+        current_step: "Recovered timed-out background job",
+        completed_at: new Date().toISOString(),
+      })
+      .eq("id", latestJob.id)
+      .eq("user_id", userId);
   }
 
-  const workerClient = await resolveWorkerSupabaseClient(request, supabase);
-  if (!workerClient) {
-    return {
-      ok: false,
-      httpStatus: 500,
-      error: "Unable to initialize authenticated background worker session.",
-    };
+  if (
+    latestRender &&
+    ACTIVE_RENDER_STATUSES.includes(latestRender.status as (typeof ACTIVE_RENDER_STATUSES)[number])
+  ) {
+    const renderStale =
+      isStaleBackgroundRecord(
+        {
+          updated_at: latestRender.locked_at ?? latestRender.updated_at,
+          started_at: latestRender.started_at,
+          created_at: latestRender.created_at,
+        },
+        12 * 60_000
+      );
+
+    if (!renderStale) {
+      const eta = await computeBackendProductionEta({
+        supabase,
+        userId,
+        targetDurationSeconds: Number(video.duration || 40),
+        clipCount: sceneCount,
+        captionStyleId: resolveCaptionStyleSpec(video.caption_preference || "kinetic-pro").id,
+        currentStage: latestRender.status,
+        progress: latestRender.progress,
+        startedAtIso: latestRender.started_at ?? latestRender.created_at,
+        activeRenderTelemetry: (latestRender.telemetry as Record<string, unknown> | null) ?? null,
+      });
+
+      if (latestJob) {
+        return {
+          ok: true,
+          created: false,
+          alreadyRunning: true,
+          job: latestJob,
+          eta,
+        };
+      }
+    } else {
+      await workerClient
+        .from("video_renders")
+        .update({
+          status: "failed",
+          verification_status: "failed",
+          error_code: "FFMPEG_FAILED",
+          safe_error_message: "Previous render timed out before completion — retrying safely.",
+          completed_at: new Date().toISOString(),
+        })
+        .eq("id", latestRender.id)
+        .eq("user_id", userId);
+    }
   }
 
   const nowIso = new Date().toISOString();
@@ -244,7 +294,7 @@ export async function enqueueCreateShortProductionJob(options: {
     };
   }
 
-  const { data: createdJob, error: jobErr } = await supabase
+  const { data: createdJob, error: jobErr } = await workerClient
     .from("generation_jobs")
     .insert({
       user_id: userId,
@@ -297,22 +347,15 @@ export async function enqueueCreateShortProductionJob(options: {
   const cloudRunCfg = getCloudRunWorkerConfig();
   if (cloudRunCfg) {
     try {
-      const dispatchRes = await fetch(`${cloudRunCfg.url}/produce`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${cloudRunCfg.secret}`,
-        },
-        body: JSON.stringify({
+      await dispatchToCloudRunWorker({
+        worker: cloudRunCfg,
+        pathname: "/produce",
+        payload: {
           jobId: createdJob.id,
           userId,
           videoId,
-        }),
-        signal: AbortSignal.timeout(12_000),
+        },
       });
-      if (!dispatchRes.ok) {
-        throw new Error(`Cloud Run production worker returned HTTP ${dispatchRes.status}.`);
-      }
     } catch (workerErr) {
       try {
         await supabase.rpc("refund_daily_video_quota");
@@ -322,7 +365,7 @@ export async function enqueueCreateShortProductionJob(options: {
       const safeErr =
         workerErr instanceof Error ? workerErr.message : "Cloud Run worker unreachable.";
       await Promise.all([
-        supabase
+        workerClient
           .from("generation_jobs")
           .update({
             status: "failed",
@@ -332,7 +375,7 @@ export async function enqueueCreateShortProductionJob(options: {
           })
           .eq("id", createdJob.id)
           .eq("user_id", userId),
-        supabase
+        workerClient
           .from("videos")
           .update({ production_stage: "failed" })
           .eq("id", videoId)

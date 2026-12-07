@@ -362,7 +362,12 @@ async function probeTts(): Promise<DiagnosticCheckResult> {
   let workerDetail = "";
   if (worker) {
     try {
-      const hRes = await fetch(`${worker.url}/health`, { signal: AbortSignal.timeout(6000) });
+      const hHeaders: Record<string, string> = {};
+      if (worker.token) hHeaders.Authorization = `Bearer ${worker.token}`;
+      const hRes = await fetch(`${worker.url}/health`, {
+        headers: hHeaders,
+        signal: AbortSignal.timeout(6000),
+      });
       workerHealthy = hRes.ok;
       workerDetail = hRes.ok ? `Worker HTTP ${hRes.status}` : `Worker degraded (${hRes.status})`;
     } catch (e) {
@@ -465,13 +470,17 @@ async function probeWorker(): Promise<DiagnosticCheckResult> {
   }
 
   try {
-    const res = await fetch(`${workerCfg.url}/health`, { signal: AbortSignal.timeout(8000) });
+    const res = await fetch(`${workerCfg.url}/health`, {
+      headers: { Authorization: `Bearer ${workerCfg.secret}` },
+      signal: AbortSignal.timeout(8000),
+    });
     const body = (await res.json().catch(() => null)) as {
       status?: string;
       ffmpegAvailable?: boolean;
       edgeTtsAvailable?: boolean;
       kokoroResolvable?: boolean;
       r2Configured?: boolean;
+      supabaseAdminConfigured?: boolean;
       activeJobs?: number;
       maxConcurrent?: number;
     } | null;
@@ -486,7 +495,7 @@ async function probeWorker(): Promise<DiagnosticCheckResult> {
       status: body?.ffmpegAvailable ? "healthy" : "degraded",
       configured: true,
       latencyMs: Date.now() - t0,
-      detail: `Healthy (${body?.activeJobs ?? 0}/${body?.maxConcurrent ?? 2} active) | FFmpeg=${body?.ffmpegAvailable} Kokoro=${body?.kokoroResolvable} Edge=${body?.edgeTtsAvailable} R2=${body?.r2Configured}`,
+      detail: `Healthy (${body?.activeJobs ?? 0}/${body?.maxConcurrent ?? 2} active) | FFmpeg=${body?.ffmpegAvailable} Kokoro=${body?.kokoroResolvable} Edge=${body?.edgeTtsAvailable} SupabaseAdmin=${body?.supabaseAdminConfigured} R2=${body?.r2Configured}`,
       checkedAt,
       lastSuccessAt: null,
       lastError: null,

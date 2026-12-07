@@ -1,6 +1,6 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "installCommand": "npm_config_onnxruntime_node_install_cuda=skip npm install",
+  "installCommand": "ONNXRUNTIME_NODE_INSTALL_CUDA=skip npm install",
   "functions": {
     "app/api/**/*.ts": {
       "maxDuration": 60

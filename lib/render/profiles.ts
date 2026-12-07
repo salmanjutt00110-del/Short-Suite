@@ -133,7 +133,7 @@ export async function detectRuntimeVideoEncoder(
 export function resolveCategoryColorFilter(category: string): string {
   const c = category.toLowerCase();
   if (c.includes("space") || c.includes("cosmos") || c.includes("scifi")) {
-    return "eq=contrast=1.06:brightness=-0.02:saturation=1.05";
+    return "eq=contrast=1.06:brightness=0.0:saturation=1.06";
   }
   if (c.includes("luxury") || c.includes("car") || c.includes("auto")) {
     return "eq=contrast=1.05:brightness=0.0:saturation=1.07";

@@ -19,6 +19,8 @@ export interface BackendEnvDiagnostic {
   pixabayConfigured: boolean;
   googleTtsConfigured: boolean;
   voiceWorkerConfigured: boolean;
+  cloudRunWorkerConfigured: boolean;
+  r2Configured: boolean;
   missingVariables: string[];
 }
 
@@ -299,6 +301,26 @@ export function getBackendEnvDiagnostic(): BackendEnvDiagnostic {
     typeof window === "undefined" ? getGoogleTtsApiKey() !== null : false;
   const voiceWorkerConfigured =
     typeof window === "undefined" ? getVoiceWorkerConfig() !== null : false;
+  const cloudRunWorkerConfigured =
+    typeof window === "undefined"
+      ? Boolean(
+          isValidHttpUrl(process.env.CLOUD_RUN_RENDER_URL) &&
+            !process.env.CLOUD_RUN_RENDER_URL?.includes("your-render-worker") &&
+            process.env.CLOUD_RUN_API_SECRET?.trim() &&
+            !isPlaceholder(process.env.CLOUD_RUN_API_SECRET)
+        )
+      : false;
+  const r2Configured =
+    typeof window === "undefined"
+      ? Boolean(
+          !isPlaceholder(process.env.R2_ACCOUNT_ID) &&
+            !isPlaceholder(process.env.R2_ACCESS_KEY_ID) &&
+            !isPlaceholder(process.env.R2_SECRET_ACCESS_KEY) &&
+            !isPlaceholder(process.env.R2_BUCKET_NAME) &&
+            !process.env.R2_ACCOUNT_ID?.includes("your-cloudflare") &&
+            !process.env.R2_ACCESS_KEY_ID?.includes("your-r2-")
+        )
+      : false;
 
   const missingVariables: string[] = [];
   if (!isValidHttpUrl(process.env.NEXT_PUBLIC_SUPABASE_URL)) {
@@ -334,6 +356,8 @@ export function getBackendEnvDiagnostic(): BackendEnvDiagnostic {
     pixabayConfigured,
     googleTtsConfigured,
     voiceWorkerConfigured,
+    cloudRunWorkerConfigured,
+    r2Configured,
     missingVariables,
   };
 }
