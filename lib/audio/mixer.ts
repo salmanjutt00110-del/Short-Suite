@@ -225,16 +225,17 @@ export async function renderAndUploadAudioMix(options: {
 
     const filters: string[] = [];
     const mixBusLabels: string[] = [];
+    const totalSamples48k = Math.max(24_000, Math.round(narrationDuration * 48_000));
 
     // Voiceover bus: 48kHz stereo, clean speech gain, split if music uses sidechaincompress
     const needVoiceSidechain = Boolean(musicInputIdx !== null && options.mixSettings.enabled);
     if (needVoiceSidechain) {
       filters.push(
-        `[0:a]aformat=sample_rates=48000:channel_layouts=stereo,volume=${options.mixSettings.voiceVolume.toFixed(3)},asplit=2[vo_dry][vo_sc]`
+        `[0:a]aformat=sample_rates=48000:channel_layouts=stereo,volume=${options.mixSettings.voiceVolume.toFixed(3)},apad=whole_len=${totalSamples48k},atrim=0:${narrationDuration.toFixed(3)},asetpts=PTS-STARTPTS,asplit=2[vo_dry][vo_sc]`
       );
     } else {
       filters.push(
-        `[0:a]aformat=sample_rates=48000:channel_layouts=stereo,volume=${options.mixSettings.voiceVolume.toFixed(3)}[vo_dry]`
+        `[0:a]aformat=sample_rates=48000:channel_layouts=stereo,volume=${options.mixSettings.voiceVolume.toFixed(3)},apad=whole_len=${totalSamples48k},atrim=0:${narrationDuration.toFixed(3)},asetpts=PTS-STARTPTS[vo_dry]`
       );
     }
     mixBusLabels.push("[vo_dry]");
@@ -263,7 +264,12 @@ export async function renderAndUploadAudioMix(options: {
       if (fadeOutSeconds > 0.02 && fadeOutStart < narrationDuration) {
         musicParts.push(`afade=t=out:st=${fadeOutStart.toFixed(3)}:d=${fadeOutSeconds.toFixed(3)}`);
       }
-      musicParts.push(`volume=${options.mixSettings.musicVolume.toFixed(3)}`);
+      musicParts.push(
+        `volume=${options.mixSettings.musicVolume.toFixed(3)}`,
+        `apad=whole_len=${totalSamples48k}`,
+        `atrim=0:${narrationDuration.toFixed(3)}`,
+        `asetpts=PTS-STARTPTS`
+      );
 
       if (options.mixSettings.enabled) {
         const duck = getDuckingParams(options.mixSettings.intensity);
@@ -278,7 +284,7 @@ export async function renderAndUploadAudioMix(options: {
       mixBusLabels.push("[music_bus]");
     }
 
-    // SFX cues bus
+    // SFX cues bus (uniform whole_len padding preserves exact linear gain without amix normalize=0)
     if (cueInputEntries.length > 0) {
       const sfxLabels: string[] = [];
       for (let i = 0; i < cueInputEntries.length; i++) {
@@ -309,6 +315,7 @@ export async function renderAndUploadAudioMix(options: {
         if (delayMs > 0) {
           parts.push(`adelay=${delayMs}|${delayMs}`);
         }
+        parts.push(`apad=whole_len=${totalSamples48k}`, `atrim=0:${narrationDuration.toFixed(3)}`, `asetpts=PTS-STARTPTS`);
         filters.push(`${parts.join(",")}[${sfxLabel}]`);
         sfxLabels.push(`[${sfxLabel}]`);
       }
@@ -317,7 +324,7 @@ export async function renderAndUploadAudioMix(options: {
         filters.push(`${sfxLabels[0]}anull[sfx_bus]`);
       } else {
         filters.push(
-          `${sfxLabels.join("")}amix=inputs=${sfxLabels.length}:duration=longest:normalize=0[sfx_bus]`
+          `${sfxLabels.join("")}amix=inputs=${sfxLabels.length}:duration=shortest:dropout_transition=0,volume=${sfxLabels.length}[sfx_bus]`
         );
       }
       mixBusLabels.push("[sfx_bus]");
@@ -333,7 +340,7 @@ export async function renderAndUploadAudioMix(options: {
       );
     } else {
       filters.push(
-        `${mixBusLabels.join("")}amix=inputs=${mixBusLabels.length}:duration=first:normalize=0,loudnorm=I=${targetI}:TP=${targetTp}:LRA=9,alimiter=limit=0.95:attack=5:release=50[master_out]`
+        `${mixBusLabels.join("")}amix=inputs=${mixBusLabels.length}:duration=first:dropout_transition=0,volume=${mixBusLabels.length},loudnorm=I=${targetI}:TP=${targetTp}:LRA=9,alimiter=limit=0.95:attack=5:release=50[master_out]`
       );
     }
 

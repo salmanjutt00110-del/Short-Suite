@@ -134,14 +134,20 @@ function findSceneStartTimes(
 }
 
 function chooseDomainProfile(category: string, sceneContext: string) {
-  const combined = `${category} ${sceneContext}`.toLowerCase();
-  if (/(luxury|car|supercar|automotive|watch|racing|porsche|ferrari|lamborghini)/.test(combined)) {
-    return "luxury";
-  }
-  if (/(aesthetic|minimal|calm|lofi|dreamy|serene|peace)/.test(combined)) return "aesthetic";
-  if (/(tech|ai|cyber|future|robot|software|code)/.test(combined)) return "technology";
-  if (/(space|cosmos|planet|galaxy|star|black hole|documentary)/.test(combined)) return "space";
-  if (/(podcast|emotional|mindset|heart|history|story)/.test(combined)) return "emotional";
+  const cat = category.toLowerCase();
+  if (/(luxury|car|supercar|automotive|racing)/.test(cat)) return "luxury";
+  if (/(aesthetic|minimal|calm|lofi|dreamy)/.test(cat)) return "aesthetic";
+  if (/\b(tech|ai|cyber|futuristic|robot|software)\b/.test(cat)) return "technology";
+  if (/(space|cosmos|galaxy|black hole)/.test(cat)) return "space";
+  if (/(podcast|emotional|mindset|heart|history)/.test(cat)) return "emotional";
+  if (/(fact|science|curiosity)/.test(cat)) return "facts";
+  if (/(motivat|discipline|fitness|workout)/.test(cat)) return "motivational";
+
+  const combined = `${cat} ${sceneContext}`.toLowerCase();
+  if (/(supercar|lamborghini|ferrari|porsche|exhaust|hypercar)/.test(combined)) return "luxury";
+  if (/\b(aesthetic|lofi|dreamy|serene)\b/.test(combined)) return "aesthetic";
+  if (/\b(cyber|futuristic|robotics|microchip|code|software)\b/.test(combined)) return "technology";
+  if (/(space|cosmos|planet|galaxy|nebula|black hole)/.test(combined)) return "space";
   if (/(fact|percent|science|curiosity)/.test(combined)) return "facts";
   return "motivational";
 }
