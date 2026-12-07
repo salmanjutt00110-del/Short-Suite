@@ -30,6 +30,7 @@ const nextConfig: NextConfig = {
     "/api/voice/**": MEDIA_RUNTIME_INCLUDES,
     "/api/phase06/**": MEDIA_RUNTIME_INCLUDES,
     "/api/admin/**": MEDIA_RUNTIME_INCLUDES,
+    "/api/health": ["./assets/fonts/**", "./node_modules/@napi-rs/**"],
   },
   outputFileTracingExcludes: {
     "*": [

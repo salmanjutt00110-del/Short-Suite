@@ -36,8 +36,30 @@ export interface RegisteredFontSummary {
   missingFiles: string[];
 }
 
+let resolvedFontsDir: string | null = null;
+
+function resolveFontsDirectory(): string {
+  if (resolvedFontsDir && fs.existsSync(/*turbopackIgnore: true*/ resolvedFontsDir)) {
+    return resolvedFontsDir;
+  }
+  const candidates = [
+    path.resolve(/*turbopackIgnore: true*/ process.cwd(), "assets", "fonts"),
+    "/var/task/assets/fonts",
+    path.resolve(/*turbopackIgnore: true*/ process.cwd(), "..", "assets", "fonts"),
+    path.resolve(/*turbopackIgnore: true*/ process.cwd(), "..", "..", "assets", "fonts"),
+  ];
+  for (const dir of candidates) {
+    if (fs.existsSync(/*turbopackIgnore: true*/ path.join(dir, "Montserrat-Black.ttf"))) {
+      resolvedFontsDir = dir;
+      return dir;
+    }
+  }
+  return candidates[0]!;
+}
+
 export function ensureRenderFontsRegistered(): RegisteredFontSummary {
-  const fontsDir = path.resolve(/*turbopackIgnore: true*/ process.cwd(), "assets", "fonts");
+  const fontsDir = resolveFontsDirectory();
+  const canvasMod = loadCanvasModule();
   const expected: Array<{ file: string; family: string }> = [
     { file: "Montserrat-Black.ttf", family: "ShortSuiteMontserrat" },
     { file: "Inter-Variable.ttf", family: "ShortSuiteInter" },
@@ -57,17 +79,67 @@ export function ensureRenderFontsRegistered(): RegisteredFontSummary {
   for (const item of expected) {
     const full = path.join(/*turbopackIgnore: true*/ fontsDir, item.file);
     if (!fs.existsSync(/*turbopackIgnore: true*/ full)) {
-      missingFiles.push(item.file);
+      missingFiles.push(`${item.file} (checked ${fontsDir})`);
       continue;
     }
-    if (!fontsRegistered) {
-      loadCanvasModule().GlobalFonts.registerFromPath(full, item.family);
+    if (!fontsRegistered || !canvasMod.GlobalFonts.has(item.family)) {
+      canvasMod.GlobalFonts.registerFromPath(full, item.family);
     }
-    loadedFamilies.push(item.family);
+    if (canvasMod.GlobalFonts.has(item.family)) {
+      loadedFamilies.push(item.family);
+    } else {
+      missingFiles.push(`${item.file} (registerFromPath false)`);
+    }
   }
 
-  fontsRegistered = true;
+  fontsRegistered = loadedFamilies.length > 0;
   return { loadedFamilies, missingFiles };
+}
+
+export function probeCaptionCanvasRuntime(): {
+  ready: boolean;
+  cwd: string;
+  fontsDir: string;
+  loadedFamilies: string[];
+  missingFiles: string[];
+  nonZeroAlphaPixels: number;
+  error: string | null;
+} {
+  const fontsDir = resolveFontsDirectory();
+  try {
+    const fonts = ensureRenderFontsRegistered();
+    const { createCanvas } = loadCanvasModule();
+    const testCanvas = createCanvas(320, 96);
+    const ctx = testCanvas.getContext("2d");
+    const primary = fonts.loadedFamilies[0] || "sans-serif";
+    ctx.font = `900 44px ${primary}`;
+    ctx.fillStyle = "#FFFFFF";
+    ctx.fillText("TEST", 20, 62);
+    const px = ctx.getImageData(0, 0, 320, 96).data;
+    let nz = 0;
+    for (let i = 3; i < px.length; i += 4) {
+      if (px[i]! > 0) nz++;
+    }
+    return {
+      ready: fonts.loadedFamilies.length > 0 && nz > 20,
+      cwd: process.cwd(),
+      fontsDir,
+      loadedFamilies: fonts.loadedFamilies,
+      missingFiles: fonts.missingFiles,
+      nonZeroAlphaPixels: nz,
+      error: null,
+    };
+  } catch (err) {
+    return {
+      ready: false,
+      cwd: process.cwd(),
+      fontsDir,
+      loadedFamilies: [],
+      missingFiles: [],
+      nonZeroAlphaPixels: 0,
+      error: err instanceof Error ? err.message : "Canvas probe failed",
+    };
+  }
 }
 
 function resolveCanvasFontFamily(
@@ -200,7 +272,7 @@ function drawCaptionFrameToRgba(options: {
   // Wrap tokens into 1-2 centered lines within 880px safe width
   const maxLineWidth = 880;
   ctx.font = `${spec.fontWeight} ${baseFontPx}px ${fontFamily}`;
-  const spaceW = ctx.measureText(" ").width * 1.16;
+  const spaceW = ctx.measureText(" ").width * 1.32;
 
   const lines: Array<typeof displayTokens> = [];
   let currentLine: typeof displayTokens = [];
@@ -339,9 +411,9 @@ function drawCaptionFrameToRgba(options: {
           spec.id === "power-punch");
 
       if (usesActivePill) {
-        const pillPadX = spec.id === "glass-light" ? 24 : 26;
+        const pillPadX = spec.id === "glass-light" ? 30 : 32;
         const pillW = Math.round(wordW + pillPadX);
-        const pillH = Math.round(fontSizeHere * 1.18);
+        const pillH = Math.round(fontSizeHere * 1.28);
         ctx.save();
         ctx.shadowColor = "rgba(0,0,0,0.55)";
         ctx.shadowBlur = 16;
@@ -349,14 +421,14 @@ function drawCaptionFrameToRgba(options: {
         ctx.fillStyle =
           spec.id === "glass-light"
             ? "rgba(255, 255, 255, 0.22)"
-            : "rgba(9, 13, 24, 0.76)";
+            : "rgba(9, 13, 24, 0.78)";
         ctx.strokeStyle =
           spec.id === "glass-light"
-            ? "rgba(255, 255, 255, 0.55)"
+            ? "rgba(255, 255, 255, 0.58)"
             : activeAccentColor;
-        ctx.lineWidth = spec.id === "glass-light" ? 1.8 : 2.2;
+        ctx.lineWidth = spec.id === "glass-light" ? 1.8 : 2.4;
         ctx.beginPath();
-        ctx.roundRect(-pillW / 2, -fontSizeHere * 0.9, pillW, pillH, 16);
+        ctx.roundRect(-pillW / 2, -fontSizeHere * 0.96, pillW, pillH, 16);
         ctx.fill();
         ctx.stroke();
         ctx.restore();
@@ -469,10 +541,20 @@ export async function renderCaptionAlphaOverlayMov(options: {
   settings: Phase06CaptionSettings;
   language: string;
   direction: "ltr" | "rtl";
-}): Promise<{ movPath: string; bandTopPx: number; frameCount: number; fonts: RegisteredFontSummary }> {
+}): Promise<{ movPath: string; bandTopPx: number; frameCount: number; nonEmptyCaptionFrames: number; fonts: RegisteredFontSummary }> {
   const fonts = ensureRenderFontsRegistered();
+  if (fonts.loadedFamilies.length === 0) {
+    throw new Error(
+      `Caption font files missing (${fonts.missingFiles.join(", ")}). Cannot render empty caption overlay.`
+    );
+  }
   const spec = resolveCaptionStyleSpec(options.settings.styleId);
-  const fontFamily = resolveCanvasFontFamily(spec, options.language, options.direction);
+  let fontFamily = resolveCanvasFontFamily(spec, options.language, options.direction);
+  // Ensure the primary resolved font family actually exists in loadedFamilies; fallback if needed
+  const primaryAlias = fontFamily.split(",")[0]?.trim() || "";
+  if (primaryAlias && !fonts.loadedFamilies.includes(primaryAlias)) {
+    fontFamily = `${fonts.loadedFamilies[0]}, ShortSuiteMontserrat, ShortSuiteInter, Arial, sans-serif`;
+  }
   const bandTopPx = resolveSafeBandTopPx(options.settings.positionZone);
   const totalFrames = Math.max(1, Math.ceil(options.totalDurationSeconds * options.fps));
 
@@ -483,6 +565,8 @@ export async function renderCaptionAlphaOverlayMov(options: {
   const emptyBuffer = Buffer.alloc(BAND_WIDTH * BAND_HEIGHT * 4, 0);
   let lastKey = "__EMPTY__";
   let lastRawBuffer: Buffer = emptyBuffer;
+  let nonEmptyCaptionFrames = 0;
+  let verifiedVisiblePixels = false;
 
   const ffmpegBin = resolveFfmpegBinary();
   await fsp.mkdir(path.dirname(options.outputMovPath), { recursive: true });
@@ -570,7 +654,44 @@ export async function renderCaptionAlphaOverlayMov(options: {
               fontFamily,
               direction: options.direction,
             });
-            const data = ctx.getImageData(0, 0, BAND_WIDTH, BAND_HEIGHT).data;
+            let data = ctx.getImageData(0, 0, BAND_WIDTH, BAND_HEIGHT).data;
+            if (!verifiedVisiblePixels && seg && seg.words.length > 0 && t - seg.startSeconds >= 0.08) {
+              let hasAlpha = false;
+              for (let i = 3; i < data.length; i += 16) {
+                if (data[i]! > 0) {
+                  hasAlpha = true;
+                  break;
+                }
+              }
+              if (!hasAlpha) {
+                // Retry once with guaranteed loaded fallback font family + regular 700 weight spec
+                const fallbackFamily = fonts.loadedFamilies[0] || "ShortSuiteInter";
+                drawCaptionFrameToRgba({
+                  ctx,
+                  segment: seg,
+                  frameTimeSec: t,
+                  spec: { ...spec, fontWeight: 700 },
+                  settings: options.settings,
+                  fontFamily: fallbackFamily,
+                  direction: options.direction,
+                });
+                data = ctx.getImageData(0, 0, BAND_WIDTH, BAND_HEIGHT).data;
+                for (let i = 3; i < data.length; i += 16) {
+                  if (data[i]! > 0) {
+                    hasAlpha = true;
+                    break;
+                  }
+                }
+                if (!hasAlpha) {
+                  throw new Error(
+                    `Caption rasterizer produced zero visible pixels (font=${fontFamily}, loaded=${fonts.loadedFamilies.join(",")}).`
+                  );
+                }
+                fontFamily = fallbackFamily;
+              }
+              verifiedVisiblePixels = true;
+            }
+            if (seg) nonEmptyCaptionFrames++;
             rawBuf = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
           }
 
@@ -595,6 +716,7 @@ export async function renderCaptionAlphaOverlayMov(options: {
     movPath: options.outputMovPath,
     bandTopPx,
     frameCount: totalFrames,
+    nonEmptyCaptionFrames,
     fonts,
   };
 }

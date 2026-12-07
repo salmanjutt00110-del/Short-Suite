@@ -96,9 +96,9 @@ function buildSmartCropFilter(options: {
 
   const entryAccent =
     transitionKind === "flash"
-      ? `fade=t=in:st=0:d=0.13:color=white,`
+      ? `eq=brightness=0.28:enable='between(t,0,0.09)',`
       : transitionKind === "fade" || transitionKind === "dissolve"
-        ? `fade=t=in:st=0:d=0.14,`
+        ? `fade=t=in:st=0:d=0.10,`
         : "";
 
   if (asset.mediaType === "image") {
@@ -693,7 +693,7 @@ export async function executeVideoRenderPipeline(options: {
       "-i",
       preparedAudioWav,
       "-filter_complex",
-      `[0:v]scale=${DEFAULT_RENDER_PROFILE.width}:${DEFAULT_RENDER_PROFILE.height}:flags=bicubic,setsar=1[v_up];[v_up][1:v]overlay=x=0:y=${overlayResult.bandTopPx}:eof_action=pass[v_final]`,
+      `[0:v]setpts=PTS-STARTPTS,scale=${DEFAULT_RENDER_PROFILE.width}:${DEFAULT_RENDER_PROFILE.height}:flags=bicubic,setsar=1[v_up];[1:v]setpts=PTS-STARTPTS[v_cap];[v_up][v_cap]overlay=x=0:y=${overlayResult.bandTopPx}:eof_action=pass[v_final]`,
       "-map",
       "[v_final]",
       "-map",
