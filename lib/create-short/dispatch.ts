@@ -3,10 +3,12 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import { resolveCaptionStyleSpec } from "@/config/captions";
 import { runCreateShortBackgroundPipeline } from "@/lib/create-short/pipeline";
 import { computeBackendProductionEta, type RealTimeEtaEstimate } from "@/lib/render/eta";
-import { isR2Configured } from "@/lib/render/r2-storage";
+import { getCloudRunWorkerConfig } from "@/lib/render/orchestrator";
+import { validateR2Configuration } from "@/lib/render/r2-storage";
 import { isExportExpired } from "@/lib/render/retention";
 import { tryCreateAdminSupabaseClient } from "@/lib/supabase/admin";
 import { tryCreateBearerSupabaseClient } from "@/lib/supabase/server";
+import type { AudioMixValidationReport } from "@/lib/audio/mixer";
 import type {
   Database,
   GenerationJobRow,
@@ -292,14 +294,66 @@ export async function enqueueCreateShortProductionJob(options: {
     .eq("id", videoId)
     .eq("user_id", userId);
 
-  setImmediate(() => {
-    void runCreateShortBackgroundPipeline({
-      supabase: workerClient,
-      userId,
-      videoId,
-      jobId: createdJob.id,
+  const cloudRunCfg = getCloudRunWorkerConfig();
+  if (cloudRunCfg) {
+    try {
+      const dispatchRes = await fetch(`${cloudRunCfg.url}/produce`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${cloudRunCfg.secret}`,
+        },
+        body: JSON.stringify({
+          jobId: createdJob.id,
+          userId,
+          videoId,
+        }),
+        signal: AbortSignal.timeout(12_000),
+      });
+      if (!dispatchRes.ok) {
+        throw new Error(`Cloud Run production worker returned HTTP ${dispatchRes.status}.`);
+      }
+    } catch (workerErr) {
+      try {
+        await supabase.rpc("refund_daily_video_quota");
+      } catch {
+        // Best-effort quota refund
+      }
+      const safeErr =
+        workerErr instanceof Error ? workerErr.message : "Cloud Run worker unreachable.";
+      await Promise.all([
+        supabase
+          .from("generation_jobs")
+          .update({
+            status: "failed",
+            error_message: safeErr,
+            current_step: "Cloud worker unavailable — prepared assets preserved",
+            completed_at: new Date().toISOString(),
+          })
+          .eq("id", createdJob.id)
+          .eq("user_id", userId),
+        supabase
+          .from("videos")
+          .update({ production_stage: "failed" })
+          .eq("id", videoId)
+          .eq("user_id", userId),
+      ]);
+      return {
+        ok: false,
+        httpStatus: 502,
+        error: safeErr,
+      };
+    }
+  } else {
+    setImmediate(() => {
+      void runCreateShortBackgroundPipeline({
+        supabase: workerClient,
+        userId,
+        videoId,
+        jobId: createdJob.id,
+      });
     });
-  });
+  }
 
   return {
     ok: true,
@@ -323,6 +377,7 @@ export async function buildCreateShortStatusPayload(options: {
     { data: jobsData },
     { data: rendersData },
     { data: pkgData },
+    { data: mixData },
   ] = await Promise.all([
     supabase.from("videos").select("*").eq("id", videoId).eq("user_id", userId).maybeSingle(),
     supabase
@@ -348,6 +403,13 @@ export async function buildCreateShortStatusPayload(options: {
     supabase
       .from("phase06_render_packages")
       .select("id, version, manifest, status, approved_at")
+      .eq("video_id", videoId)
+      .eq("user_id", userId)
+      .order("version", { ascending: false })
+      .limit(1),
+    supabase
+      .from("video_audio_mix")
+      .select("id, music_asset_id, validation_metadata")
       .eq("video_id", videoId)
       .eq("user_id", userId)
       .order("version", { ascending: false })
@@ -407,15 +469,28 @@ export async function buildCreateShortStatusPayload(options: {
     activeRenderTelemetry: (renderJob?.telemetry as Record<string, unknown> | null) ?? null,
   });
 
+  const r2Validation = validateR2Configuration();
   const blockers = {
-    missingServiceRoleKey: false,
+    missingServiceRoleKey: process.env.VERCEL === "1" && !tryCreateAdminSupabaseClient(),
     missingR2OrStaging:
-      !isR2Configured() && process.env.SHORTSUITE_ALLOW_LOCAL_EXPORT_STAGING !== "true",
-    missingCloudRunWorker: !(
-      process.env.CLOUD_RUN_RENDER_URL?.trim() &&
-      !process.env.CLOUD_RUN_RENDER_URL.includes("your-render-worker")
-    ),
+      !r2Validation.configured && process.env.SHORTSUITE_ALLOW_LOCAL_EXPORT_STAGING !== "true",
+    missingR2Variables: r2Validation.missingVariables,
+    missingCloudRunWorker: !getCloudRunWorkerConfig(),
   };
+
+  const mixRow = mixData?.[0] as
+    | { id: string; music_asset_id: string | null; validation_metadata: unknown }
+    | undefined;
+  const mixVal = (mixRow?.validation_metadata as AudioMixValidationReport | null) ?? null;
+  const audioMixDetails = mixRow
+    ? {
+        musicIncluded: Boolean(mixVal?.musicIncluded),
+        sfxCountApplied: Number(mixVal?.sfxCountApplied ?? 0),
+        duckingApplied: Boolean(mixVal?.duckingApplied),
+        meanVolumeDb: mixVal?.meanVolumeDb ?? null,
+        maxVolumeDb: mixVal?.maxVolumeDb ?? null,
+      }
+    : null;
 
   let quota: unknown = null;
   try {
@@ -462,6 +537,7 @@ export async function buildCreateShortStatusPayload(options: {
     matchedScenesCount,
     voiceReady: Boolean(video.selected_voice_generation_id),
     audioMixReady: Boolean(video.selected_audio_mix_id),
+    audioMixDetails,
     captionsReady: Boolean(video.selected_caption_track_id && video.selected_phase06_package_id),
     packageReady: latestPkg?.status === "approved",
     pipelineJob,

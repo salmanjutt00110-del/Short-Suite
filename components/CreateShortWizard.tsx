@@ -114,6 +114,14 @@ interface StatusResultPayload {
   highlightColor: string | null;
 }
 
+export interface AudioMixDetailsSummary {
+  musicIncluded: boolean;
+  sfxCountApplied: number;
+  duckingApplied: boolean;
+  meanVolumeDb: number | null;
+  maxVolumeDb: number | null;
+}
+
 export interface InitialWizardHydration {
   video: VideoRow | null;
   scenes: VideoSceneRow[];
@@ -125,8 +133,10 @@ export interface InitialWizardHydration {
   blockers: {
     missingServiceRoleKey: boolean;
     missingR2OrStaging: boolean;
+    missingR2Variables?: string[];
     missingCloudRunWorker: boolean;
   };
+  audioMixDetails?: AudioMixDetailsSummary | null;
   result: StatusResultPayload | null;
   recentDrafts: { id: string; title: string; workflow_step: number; production_stage: string; updated_at: string }[];
 }
@@ -143,7 +153,7 @@ function parseWizardOptionsSafe(raw: unknown): CreateShortWizardOptions {
 
 function formatCountdownMmSs(seconds: number | null): string {
   if (seconds === null || !Number.isFinite(seconds)) {
-    return "Calculating…";
+    return "Estimating remaining time…";
   }
   if (seconds <= 0) {
     return "Finalizing…";
@@ -153,12 +163,73 @@ function formatCountdownMmSs(seconds: number | null): string {
   return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
 }
 
+function formatElapsedMmSs(startedAtIso: string | null | undefined, tickSeconds: number): string {
+  if (!startedAtIso) return "00:00";
+  const startMs = new Date(startedAtIso).getTime();
+  if (!Number.isFinite(startMs)) return "00:00";
+  const elapsedSec = Math.max(0, Math.floor((Date.now() - startMs) / 1000) + tickSeconds * 0);
+  const mins = Math.floor(elapsedSec / 60);
+  const secs = Math.floor(elapsedSec % 60);
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
+function classifySafeProductionError(
+  rawMessage: string | null,
+  blockers: InitialWizardHydration["blockers"]
+): { heading: string; message: string } {
+  const lower = (rawMessage || "").toLowerCase();
+  if (
+    lower.includes("kokoro") ||
+    lower.includes("edge_tts") ||
+    lower.includes("edge tts") ||
+    lower.includes("voice generation") ||
+    lower.includes("voice pipeline") ||
+    lower.includes("tts") ||
+    lower.includes("alignment")
+  ) {
+    return {
+      heading: "Voice generation problem",
+      message:
+        "Voice generation is temporarily unavailable. Your prepared script and footage are safely saved.",
+    };
+  }
+  if (
+    lower.includes("r2") ||
+    lower.includes("storage") ||
+    lower.includes("bucket") ||
+    blockers.missingR2OrStaging
+  ) {
+    return {
+      heading: "Storage configuration problem",
+      message: "Video export is currently unavailable because storage is not configured.",
+    };
+  }
+  if (
+    lower.includes("worker") ||
+    lower.includes("cloud run") ||
+    blockers.missingCloudRunWorker
+  ) {
+    return {
+      heading: "Cloud rendering worker unavailable",
+      message:
+        "The cloud video rendering worker is offline or not configured. Your prepared assets are safely saved.",
+    };
+  }
+  return {
+    heading: "Rendering failure",
+    message:
+      "Video rendering encountered an error. You can retry without losing your prepared assets.",
+  };
+}
+
 export function CreateShortWizard({
   initial,
   initialQuota = null,
+  isAdmin = false,
 }: {
   initial: InitialWizardHydration;
   initialQuota?: { dailyLimit: number; dailyUsed: number; remainingToday: number } | null;
+  isAdmin?: boolean;
 }) {
   const initialVideo = initial.video;
   const initialStep = initial.result
@@ -227,6 +298,9 @@ export function CreateShortWizard({
   const [audioMixReady, setAudioMixReady] = useState<boolean>(
     Boolean(initialVideo?.selected_audio_mix_id)
   );
+  const [audioMixDetails, setAudioMixDetails] = useState<AudioMixDetailsSummary | null>(
+    initial.audioMixDetails ?? null
+  );
   const [captionsReady, setCaptionsReady] = useState<boolean>(
     Boolean(initialVideo?.selected_caption_track_id && initialVideo?.selected_phase06_package_id)
   );
@@ -235,6 +309,7 @@ export function CreateShortWizard({
   const [countdownSeconds, setCountdownSeconds] = useState<number | null>(
     initial.eta?.estimatedSecondsRemaining ?? null
   );
+  const [elapsedTick, setElapsedTick] = useState(0);
   const [blockers, setBlockers] = useState(initial.blockers);
   const [result, setResult] = useState<StatusResultPayload | null>(initial.result);
 
@@ -277,6 +352,7 @@ export function CreateShortWizard({
     }
 
     const recalc = () => {
+      setElapsedTick((t) => t + 1);
       const targetMs = countdownMinTargetRef.current ?? incomingMs;
       if (!Number.isFinite(targetMs)) return;
       const diff = Math.max(0, Math.round((targetMs - Date.now()) / 1000));
@@ -306,6 +382,9 @@ export function CreateShortWizard({
       setMatchedScenesCount(Number(data.matchedScenesCount ?? 0));
       setVoiceReady(Boolean(data.voiceReady));
       setAudioMixReady(Boolean(data.audioMixReady));
+      if (data.audioMixDetails !== undefined) {
+        setAudioMixDetails(data.audioMixDetails ?? null);
+      }
       setCaptionsReady(Boolean(data.captionsReady));
       setPipelineJob(data.pipelineJob ?? null);
       setRenderJob(data.renderJob ?? null);
@@ -632,41 +711,53 @@ export function CreateShortWizard({
     const isCaptionsDone = captionsReady;
     const isRenderDone = overallStage === "completed";
 
+    const mixDetailText = !isMixDone
+      ? "Matching music & Studio SFX"
+      : audioMixDetails
+        ? `${audioMixDetails.musicIncluded ? "Music" : "Voice"} + ${audioMixDetails.sfxCountApplied} SFX mixed${
+            audioMixDetails.meanVolumeDb !== null ? ` (${audioMixDetails.meanVolumeDb} dB)` : ""
+          }`
+        : "Normalized mix saved";
+
     return [
       {
         id: "script",
         label: "AI Script, Hook & Niche Detection",
-        detail: sCount > 0 ? `${sCount} visual scenes validated` : "Ready",
+        detail: sCount > 0 ? `${sCount} visual scenes validated` : "Analyzing topic",
         done: sCount > 0,
-        active: overallStage === "script_ready",
+        active: overallStage === "analyzing" || overallStage === "script_completed",
       },
       {
         id: "media",
         label: "Stock Footage & Image Matching",
         detail: isMediaDone ? `${matchedScenesCount}/${sCount} clips matched` : "Searching Pixabay & Unsplash",
         done: isMediaDone,
-        active: overallStage === "media_discovery",
+        active: overallStage === "media_searching" || overallStage === "media_discovery",
       },
       {
         id: "voice",
         label: "AI Voiceover & Word-Level Timings",
         detail: isVoiceDone ? "Narration & Whisper timestamps ready" : "Kokoro / Edge TTS synthesis",
         done: isVoiceDone,
-        active: overallStage === "voice_generation",
+        active:
+          overallStage === "voice_generating" ||
+          overallStage === "voice_generation" ||
+          overallStage === "alignment_processing" ||
+          overallStage === "aligning",
       },
       {
         id: "mix",
         label: "Background Music, SFX & Audio Mastering",
-        detail: isMixDone ? "LUFS-normalized mix with ducking" : "Matching music & 30 CC0 SFX",
+        detail: mixDetailText,
         done: isMixDone,
-        active: overallStage === "audio_mix",
+        active: overallStage === "audio_mixing" || overallStage === "audio_mix",
       },
       {
         id: "captions",
         label: `Animated Captions (${selectedCaptionSpec.name})`,
         detail: isCaptionsDone ? "Synchronized keyframes & manifest ready" : "Building render package",
         done: isCaptionsDone,
-        active: overallStage === "captions_sync",
+        active: overallStage === "caption_rendering" || overallStage === "captions_sync",
       },
       {
         id: "render",
@@ -678,6 +769,7 @@ export function CreateShortWizard({
             : "FFmpeg compositor + cloud export",
         done: isRenderDone,
         active:
+          overallStage === "video_rendering" ||
           overallStage === "video_render" ||
           overallStage === "queued" ||
           overallStage === "preparing" ||
@@ -686,6 +778,7 @@ export function CreateShortWizard({
           overallStage === "composing_video" ||
           overallStage === "rendering_audio" ||
           overallStage === "encoding" ||
+          overallStage === "validating" ||
           overallStage === "verifying" ||
           overallStage === "uploading",
       },
@@ -695,6 +788,7 @@ export function CreateShortWizard({
     matchedScenesCount,
     voiceReady,
     audioMixReady,
+    audioMixDetails,
     captionsReady,
     overallStage,
     selectedCaptionSpec.name,
@@ -703,6 +797,13 @@ export function CreateShortWizard({
 
   const failureMessage =
     pipelineJob?.error_message || renderJob?.safe_error_message || null;
+  const safeErrorInfo = useMemo(
+    () =>
+      failureMessage || overallStage === "failed"
+        ? classifySafeProductionError(failureMessage, blockers)
+        : null,
+    [failureMessage, overallStage, blockers]
+  );
 
   return (
     <div className="space-y-6 pb-20 sm:pb-6">
@@ -1599,16 +1700,25 @@ export function CreateShortWizard({
                 </p>
               </div>
 
-              {/* Real Persistent ETA Timer */}
+              {/* Real Persistent ETA & Elapsed Timer */}
               <div className="w-full rounded-2xl border border-slate-200 bg-[#F8FAFF] px-4 py-3 text-left sm:w-auto sm:text-right">
                 <div className="flex items-center justify-start gap-1 text-[11px] font-semibold text-[#64748B] sm:justify-end">
                   <Clock className="h-3.5 w-3.5 text-[#2563EB]" />
                   Estimated time remaining
                 </div>
-                <div className="mt-1 font-mono text-2xl font-extrabold text-[#0F172A]">
+                <div className="mt-1 font-mono text-xl font-extrabold text-[#0F172A]">
                   {overallStage === "failed" || overallStage === "cancelled"
                     ? "--:--"
                     : formatCountdownMmSs(countdownSeconds)}
+                </div>
+                <div className="mt-0.5 font-mono text-[11px] text-[#64748B]">
+                  Elapsed:{" "}
+                  {formatElapsedMmSs(
+                    pipelineJob?.started_at ?? videoRecord?.production_started_at,
+                    elapsedTick
+                  )}
+                  {" • "}
+                  Stage: {overallStage.replaceAll("_", " ")}
                 </div>
                 {eta?.measuredRenderSpeed ? (
                   <div className="text-[11px] font-medium text-[#059669]">
@@ -1672,21 +1782,41 @@ export function CreateShortWizard({
               ))}
             </div>
 
-            {/* Honest Error / Blocker Box */}
-            {failureMessage || overallStage === "failed" ? (
+            {/* Categorized Safe Error Box */}
+            {safeErrorInfo ? (
               <div
                 role="alert"
                 className="mt-5 rounded-2xl border border-amber-200 bg-amber-50 p-4 text-xs text-amber-950"
               >
-                <div className="font-bold">Final MP4 Rendering Paused — All Creative Assets Saved</div>
-                <p className="mt-1 leading-relaxed">{failureMessage || "Pipeline failed cleanly."}</p>
-                {blockers.missingServiceRoleKey || blockers.missingR2OrStaging ? (
-                  <p className="mt-2 font-medium text-amber-900">
-                    Server checklist: {blockers.missingServiceRoleKey ? "Set SUPABASE_SERVICE_ROLE_KEY in .env.local. " : ""}
-                    {blockers.missingR2OrStaging
-                      ? "Enable & configure Cloudflare R2 credentials (R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET_NAME) or SHORTSUITE_ALLOW_LOCAL_EXPORT_STAGING=true."
-                      : ""}
-                  </p>
+                <div className="font-bold">{safeErrorInfo.heading}</div>
+                <p className="mt-1 leading-relaxed">{safeErrorInfo.message}</p>
+                {isAdmin && (failureMessage || blockers.missingCloudRunWorker || blockers.missingR2OrStaging) ? (
+                  <details className="mt-2.5 rounded-xl border border-amber-200/80 bg-white/70 p-2.5 text-[11px] text-amber-950">
+                    <summary className="cursor-pointer font-semibold">
+                      Administrator Infrastructure Details
+                    </summary>
+                    {failureMessage ? (
+                      <p className="mt-1.5 font-mono break-words text-[#334155]">
+                        {failureMessage}
+                      </p>
+                    ) : null}
+                    <ul className="mt-1.5 list-disc space-y-0.5 pl-4 text-[#475569]">
+                      {blockers.missingCloudRunWorker ? (
+                        <li>Configure CLOUD_RUN_RENDER_URL and CLOUD_RUN_API_SECRET for cloud Kokoro/Edge/FFmpeg production.</li>
+                      ) : null}
+                      {blockers.missingR2OrStaging ? (
+                        <li>
+                          Configure Cloudflare R2 credentials (
+                          {blockers.missingR2Variables?.join(", ") ||
+                            "R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET_NAME"}
+                          ).
+                        </li>
+                      ) : null}
+                      {blockers.missingServiceRoleKey ? (
+                        <li>Set SUPABASE_SERVICE_ROLE_KEY for background worker authorization.</li>
+                      ) : null}
+                    </ul>
+                  </details>
                 ) : null}
               </div>
             ) : null}

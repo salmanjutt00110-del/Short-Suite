@@ -30,6 +30,9 @@ export interface AlignedWordTiming {
   end: number;
   confidence?: number;
   source: AlignmentSource;
+  sentenceId?: number;
+  captionGroupId?: number;
+  highlight?: boolean;
 }
 
 export interface WordAlignmentResult {
@@ -158,6 +161,32 @@ async function extractWhisperGroqWordSpans(options: {
   } finally {
     clearTimeout(timeout);
   }
+}
+
+async function extractWhisperGroqWithRetry(options: {
+  audioBuffer: Buffer;
+  format: "wav" | "mp3";
+  language: string;
+}): Promise<{ spans: ProviderWordSpan[]; providerName: string }> {
+  let lastErr: unknown;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      return await extractWhisperGroqWordSpans({
+        ...options,
+        timeoutMs: attempt === 1 ? 45000 : 55000,
+      });
+    } catch (err) {
+      lastErr = err;
+      const msg = err instanceof Error ? err.message : "";
+      if (msg.includes("GROQ_API_KEY is not configured")) {
+        throw err;
+      }
+      if (attempt < 2) {
+        await new Promise((r) => setTimeout(r, 900));
+      }
+    }
+  }
+  throw lastErr;
 }
 
 const LOCAL_WHISPER_SCRIPT = `
@@ -520,6 +549,64 @@ export function validateWordTimings(options: {
   return { valid: errors.length === 0, errors };
 }
 
+export function annotateWordsWithCaptionStructure(
+  words: AlignedWordTiming[],
+  explicitHighlightWords?: readonly string[]
+): AlignedWordTiming[] {
+  const explicitSet = new Set(
+    (explicitHighlightWords ?? [])
+      .flatMap((w) => w.split(/\s+/))
+      .map((w) => w.toLowerCase().replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, ""))
+      .filter((w) => w.length >= 2)
+  );
+  const stopSet = new Set([
+    "the", "and", "for", "with", "that", "this", "from", "into", "your", "their", "have", "were", "what", "when", "why",
+  ]);
+
+  let sentenceId = 1;
+  let captionGroupId = 1;
+  let groupLen = 0;
+
+  return words.map((w, idx) => {
+    const prev = idx > 0 ? words[idx - 1] : undefined;
+    const prevText = prev?.word.trim() ?? "";
+    const prevEndedSentence = /[.!?؟۔।]+$/.test(prevText);
+    const prevClauseBreak = /[,;:،؛]+$/.test(prevText);
+    const gap = prev ? w.start - prev.end : 0;
+
+    if (prevEndedSentence) {
+      sentenceId += 1;
+    }
+
+    if (
+      idx > 0 &&
+      (prevEndedSentence ||
+        gap >= 0.35 ||
+        groupLen >= 4 ||
+        (prevClauseBreak && groupLen >= 2))
+    ) {
+      captionGroupId += 1;
+      groupLen = 0;
+    }
+    groupLen += 1;
+
+    const clean = w.word.toLowerCase().replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
+    const isHighlight = Boolean(
+      /\d/.test(w.word) ||
+        (clean && explicitSet.has(clean)) ||
+        /[!؟]$/.test(w.word.trim()) ||
+        (clean.length >= 7 && !stopSet.has(clean))
+    );
+
+    return {
+      ...w,
+      sentenceId,
+      captionGroupId,
+      highlight: isHighlight,
+    };
+  });
+}
+
 export async function generateWordLevelAlignment(options: {
   normalizedScript: string;
   language: string;
@@ -527,6 +614,7 @@ export async function generateWordLevelAlignment(options: {
   format: "wav" | "mp3";
   durationSeconds: number;
   edgeWordEvents?: EdgeWordBoundaryEvent[];
+  highlightWords?: readonly string[];
 }): Promise<WordAlignmentResult> {
   const scriptTokens = tokenizeScriptWords(options.normalizedScript);
   const warnings: string[] = [];
@@ -563,10 +651,10 @@ export async function generateWordLevelAlignment(options: {
     alignmentProvider = "edge_tts:word_boundary";
   }
 
-  // 2. Otherwise use Groq Whisper (primary acoustic aligner)
+  // 2. Otherwise use Groq Whisper (primary acoustic aligner, with transient retry)
   if (providerSpans.length === 0) {
     try {
-      const groqResult = await extractWhisperGroqWordSpans({
+      const groqResult = await extractWhisperGroqWithRetry({
         audioBuffer: options.audioBuffer,
         format: options.format,
         language: options.language,
@@ -635,6 +723,11 @@ export async function generateWordLevelAlignment(options: {
     };
   }
 
+  const annotatedWords = annotateWordsWithCaptionStructure(
+    reconciled.words,
+    options.highlightWords
+  );
+
   const alignmentStatus =
     reconciled.matchedRatio < 0.88 || combinedWarnings.length > 0
       ? "review_required"
@@ -643,7 +736,7 @@ export async function generateWordLevelAlignment(options: {
   return {
     language: options.language,
     duration_seconds: options.durationSeconds,
-    words: reconciled.words,
+    words: annotatedWords,
     alignmentStatus,
     alignmentProvider,
     warnings: combinedWarnings,

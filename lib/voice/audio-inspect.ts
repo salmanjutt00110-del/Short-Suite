@@ -25,6 +25,106 @@ export interface AudioInspection {
   fileSizeBytes: number;
 }
 
+const MPEG_BITRATES_V1_L3 = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0];
+const MPEG_BITRATES_V2_L3 = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0];
+const MPEG_SAMPLE_RATES_V1 = [44100, 48000, 32000, 0];
+const MPEG_SAMPLE_RATES_V2 = [22050, 24000, 16000, 0];
+const MPEG_SAMPLE_RATES_V25 = [11025, 12000, 8000, 0];
+
+function skipId3v2Offset(buffer: Buffer): number {
+  if (
+    buffer.length >= 10 &&
+    buffer[0] === 0x49 &&
+    buffer[1] === 0x44 &&
+    buffer[2] === 0x33
+  ) {
+    const size =
+      ((buffer[6]! & 0x7f) << 21) |
+      ((buffer[7]! & 0x7f) << 14) |
+      ((buffer[8]! & 0x7f) << 7) |
+      (buffer[9]! & 0x7f);
+    return Math.min(buffer.length, 10 + size);
+  }
+  return 0;
+}
+
+/**
+ * Pure-JS MPEG Layer-3 frame parser used when FFmpeg binary is absent (e.g. serverless).
+ */
+export function parseMp3Buffer(buffer: Buffer): AudioInspection {
+  if (buffer.length < 128) {
+    throw new Error(`MP3 buffer too small (${buffer.length} bytes).`);
+  }
+
+  let offset = skipId3v2Offset(buffer);
+  let totalDuration = 0;
+  let detectedSampleRate = 24000;
+  let detectedChannels = 1;
+  let validFrames = 0;
+
+  while (offset + 4 <= buffer.length) {
+    const b0 = buffer[offset]!;
+    const b1 = buffer[offset + 1]!;
+    if (b0 !== 0xff || (b1 & 0xe0) !== 0xe0) {
+      offset++;
+      continue;
+    }
+
+    const versionBits = (b1 >> 3) & 0x03;
+    const layerBits = (b1 >> 1) & 0x03;
+    if (versionBits === 1 || layerBits !== 1) {
+      offset++;
+      continue;
+    }
+
+    const b2 = buffer[offset + 2]!;
+    const b3 = buffer[offset + 3]!;
+    const bitrateIdx = (b2 >> 4) & 0x0f;
+    const srIdx = (b2 >> 2) & 0x03;
+    const padding = (b2 >> 1) & 0x01;
+    const channelMode = (b3 >> 6) & 0x03;
+
+    const isV1 = versionBits === 3;
+    const bitrateKbps = isV1
+      ? (MPEG_BITRATES_V1_L3[bitrateIdx] ?? 0)
+      : (MPEG_BITRATES_V2_L3[bitrateIdx] ?? 0);
+    const sampleRate = isV1
+      ? (MPEG_SAMPLE_RATES_V1[srIdx] ?? 0)
+      : versionBits === 2
+        ? (MPEG_SAMPLE_RATES_V2[srIdx] ?? 0)
+        : (MPEG_SAMPLE_RATES_V25[srIdx] ?? 0);
+
+    if (bitrateKbps <= 0 || sampleRate <= 0) {
+      offset++;
+      continue;
+    }
+
+    const samplesPerFrame = isV1 ? 1152 : 576;
+    const frameLength = Math.floor(((samplesPerFrame / 8) * (bitrateKbps * 1000)) / sampleRate) + padding;
+    if (frameLength < 24 || offset + frameLength > buffer.length) {
+      break;
+    }
+
+    detectedSampleRate = sampleRate;
+    detectedChannels = channelMode === 3 ? 1 : 2;
+    totalDuration += samplesPerFrame / sampleRate;
+    validFrames++;
+    offset += frameLength;
+  }
+
+  if (validFrames === 0 || totalDuration <= 0) {
+    throw new Error("MP3 audio buffer contains no decodable MPEG frames.");
+  }
+
+  return {
+    format: "mp3",
+    channels: detectedChannels,
+    sampleRate: detectedSampleRate,
+    durationSeconds: Number(totalDuration.toFixed(3)),
+    fileSizeBytes: buffer.length,
+  };
+}
+
 function getFfmpegBinary(): string {
   const configured = process.env.FFMPEG_PATH?.trim();
   return configured && configured.length > 0 ? configured : "ffmpeg";
@@ -222,12 +322,23 @@ export async function mergeAudioChunksWithFfmpeg(
           ]
         : ["-y", "-f", "concat", "-safe", "0", "-i", listPath, "-c", "copy", outPath];
 
-    await execFileAsync(getFfmpegBinary(), args, { timeout: 45000 });
-    const merged = await fs.readFile(outPath);
-    if (merged.length < 128) {
-      throw new Error("Merged audio output is unexpectedly empty.");
+    try {
+      await execFileAsync(getFfmpegBinary(), args, { timeout: 45000 });
+      const merged = await fs.readFile(outPath);
+      if (merged.length < 128) {
+        throw new Error("Merged audio output is unexpectedly empty.");
+      }
+      return merged;
+    } catch (ffmpegErr) {
+      const code = (ffmpegErr as { code?: string }).code;
+      if (format === "mp3" && (code === "ENOENT" || process.env.VERCEL === "1")) {
+        const cleanedParts = buffers.map((buf, idx) =>
+          idx === 0 ? buf : buf.subarray(skipId3v2Offset(buf))
+        );
+        return Buffer.concat(cleanedParts);
+      }
+      throw ffmpegErr;
     }
-    return merged;
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
   }
@@ -288,8 +399,15 @@ export async function inspectAudioBuffer(
       });
       stderr = res.stderr;
     } catch (error) {
-      const errObj = error as { stderr?: string };
+      const errObj = error as { code?: string; stderr?: string };
+      if (errObj.code === "ENOENT" || !errObj.stderr) {
+        return parseMp3Buffer(buffer);
+      }
       stderr = errObj.stderr || "";
+    }
+
+    if (!/Duration:/i.test(stderr)) {
+      return parseMp3Buffer(buffer);
     }
 
     const parsed = parseDurationFromFfmpegStderr(stderr);

@@ -22,6 +22,15 @@ export interface R2EnvConfig {
   publicBaseUrl: string | null;
 }
 
+export interface R2ValidationResult {
+  configured: boolean;
+  missingVariables: string[];
+  bucketName: string | null;
+  accountIdConfigured: boolean;
+  endpoint: string | null;
+  publicBaseUrl: string | null;
+}
+
 function isPlaceholderValue(val: string | undefined): boolean {
   if (!val) return true;
   const trimmed = val.trim();
@@ -33,28 +42,45 @@ function isPlaceholderValue(val: string | undefined): boolean {
   );
 }
 
-export function getR2Config(): R2EnvConfig | null {
+export function validateR2Configuration(): R2ValidationResult {
   const accountId = process.env.R2_ACCOUNT_ID?.trim();
   const accessKeyId = process.env.R2_ACCESS_KEY_ID?.trim();
   const secretAccessKey = process.env.R2_SECRET_ACCESS_KEY?.trim();
   const bucketName = process.env.R2_BUCKET_NAME?.trim();
-  const publicBaseUrl = process.env.R2_PUBLIC_BASE_URL?.trim() || process.env.R2_PUBLIC_URL?.trim() || null;
+  const publicBaseUrl =
+    process.env.R2_PUBLIC_BASE_URL?.trim() || process.env.R2_PUBLIC_URL?.trim() || null;
 
-  if (
-    isPlaceholderValue(accountId) ||
-    isPlaceholderValue(accessKeyId) ||
-    isPlaceholderValue(secretAccessKey) ||
-    isPlaceholderValue(bucketName)
-  ) {
+  const missingVariables: string[] = [];
+  if (isPlaceholderValue(accountId)) missingVariables.push("R2_ACCOUNT_ID");
+  if (isPlaceholderValue(accessKeyId)) missingVariables.push("R2_ACCESS_KEY_ID");
+  if (isPlaceholderValue(secretAccessKey)) missingVariables.push("R2_SECRET_ACCESS_KEY");
+  if (isPlaceholderValue(bucketName)) missingVariables.push("R2_BUCKET_NAME");
+
+  const configured = missingVariables.length === 0;
+  return {
+    configured,
+    missingVariables,
+    bucketName: !isPlaceholderValue(bucketName) ? bucketName! : null,
+    accountIdConfigured: !isPlaceholderValue(accountId),
+    endpoint: !isPlaceholderValue(accountId)
+      ? `https://${accountId!}.r2.cloudflarestorage.com`
+      : null,
+    publicBaseUrl: publicBaseUrl && !isPlaceholderValue(publicBaseUrl) ? publicBaseUrl : null,
+  };
+}
+
+export function getR2Config(): R2EnvConfig | null {
+  const val = validateR2Configuration();
+  if (!val.configured) {
     return null;
   }
 
   return {
-    accountId: accountId!,
-    accessKeyId: accessKeyId!,
-    secretAccessKey: secretAccessKey!,
-    bucketName: bucketName!,
-    publicBaseUrl: publicBaseUrl && !isPlaceholderValue(publicBaseUrl) ? publicBaseUrl : null,
+    accountId: process.env.R2_ACCOUNT_ID!.trim(),
+    accessKeyId: process.env.R2_ACCESS_KEY_ID!.trim(),
+    secretAccessKey: process.env.R2_SECRET_ACCESS_KEY!.trim(),
+    bucketName: val.bucketName!,
+    publicBaseUrl: val.publicBaseUrl,
   };
 }
 
@@ -66,6 +92,7 @@ function createR2Client(cfg: R2EnvConfig): S3Client {
   return new S3Client({
     region: "auto",
     endpoint: `https://${cfg.accountId}.r2.cloudflarestorage.com`,
+    forcePathStyle: true,
     credentials: {
       accessKeyId: cfg.accessKeyId,
       secretAccessKey: cfg.secretAccessKey,
@@ -74,16 +101,41 @@ function createR2Client(cfg: R2EnvConfig): S3Client {
   });
 }
 
+export type R2VideoAssetFolder =
+  | "voiceover"
+  | "stock"
+  | "music"
+  | "sfx"
+  | "captions"
+  | "renders";
+
+export function buildVideoFolderObjectKey(options: {
+  userId: string;
+  videoId: string;
+  folder?: R2VideoAssetFolder;
+  filename: string;
+}): string {
+  const u = options.userId.replace(/[^a-zA-Z0-9-]/g, "");
+  const v = options.videoId.replace(/[^a-zA-Z0-9-]/g, "");
+  const cleanFile = options.filename.replace(/[^a-zA-Z0-9._-]/g, "_");
+  return options.folder
+    ? `users/${u}/videos/${v}/${options.folder}/${cleanFile}`
+    : `users/${u}/videos/${v}/${cleanFile}`;
+}
+
 export function buildUserExportObjectKey(options: {
   userId: string;
   videoId: string;
   renderJobId: string;
   ext: "mp4" | "jpg";
 }): string {
-  const u = options.userId.replace(/[^a-zA-Z0-9-]/g, "");
-  const v = options.videoId.replace(/[^a-zA-Z0-9-]/g, "");
   const r = options.renderJobId.replace(/[^a-zA-Z0-9-]/g, "");
-  return `users/${u}/exports/${v}/${r}.${options.ext}`;
+  return buildVideoFolderObjectKey({
+    userId: options.userId,
+    videoId: options.videoId,
+    folder: "renders",
+    filename: `${r}.${options.ext}`,
+  });
 }
 
 export function getLocalQaStagingRoot(): string {
@@ -157,22 +209,42 @@ export async function uploadRenderExportArtifacts(options: {
 
   const client = createR2Client(cfg);
   try {
-    const mp4Stream = fs.createReadStream(options.mp4FilePath);
-    await client.send(
-      new PutObjectCommand({
-        Bucket: cfg.bucketName,
-        Key: mp4ObjectKey,
-        Body: mp4Stream,
-        ContentType: "video/mp4",
-        ContentLength: stat.size,
-        Metadata: {
-          "shortsuite-user-id": options.userId,
-          "shortsuite-video-id": options.videoId,
-          "shortsuite-render-id": options.renderJobId,
-          "shortsuite-sha256": sha256,
-        },
-      })
-    );
+    // Retry-safe deduplication: skip redundant upload if identical size + SHA-256 already exists in R2
+    let alreadyUploaded = false;
+    try {
+      const existing = await client.send(
+        new HeadObjectCommand({ Bucket: cfg.bucketName, Key: mp4ObjectKey }),
+        { abortSignal: AbortSignal.timeout(12_000) }
+      );
+      if (
+        existing.ContentLength === stat.size &&
+        existing.Metadata?.["shortsuite-sha256"] === sha256
+      ) {
+        alreadyUploaded = true;
+      }
+    } catch {
+      // Object not yet uploaded; proceed cleanly
+    }
+
+    if (!alreadyUploaded) {
+      const mp4Stream = fs.createReadStream(options.mp4FilePath);
+      await client.send(
+        new PutObjectCommand({
+          Bucket: cfg.bucketName,
+          Key: mp4ObjectKey,
+          Body: mp4Stream,
+          ContentType: "video/mp4",
+          ContentLength: stat.size,
+          Metadata: {
+            "shortsuite-user-id": options.userId,
+            "shortsuite-video-id": options.videoId,
+            "shortsuite-render-id": options.renderJobId,
+            "shortsuite-sha256": sha256,
+          },
+        }),
+        { abortSignal: AbortSignal.timeout(90_000) }
+      );
+    }
 
     if (fs.existsSync(options.thumbnailFilePath)) {
       const thumbBuf = await fsp.readFile(options.thumbnailFilePath);
@@ -183,18 +255,20 @@ export async function uploadRenderExportArtifacts(options: {
           Body: thumbBuf,
           ContentType: "image/jpeg",
           ContentLength: thumbBuf.byteLength,
-        })
+        }),
+        { abortSignal: AbortSignal.timeout(30_000) }
       );
     }
 
     // Verify physical R2 object presence & size match before declaring success
     const head = await client.send(
-      new HeadObjectCommand({ Bucket: cfg.bucketName, Key: mp4ObjectKey })
+      new HeadObjectCommand({ Bucket: cfg.bucketName, Key: mp4ObjectKey }),
+      { abortSignal: AbortSignal.timeout(12_000) }
     );
-    if (!head.ContentLength || head.ContentLength !== stat.size) {
+    if (!head.ContentLength || head.ContentLength !== stat.size || head.ContentType !== "video/mp4") {
       throw new RenderPipelineError(
         "STORAGE_INTEGRITY_FAILED",
-        `R2 uploaded byte count (${head.ContentLength ?? 0}) does not match verified MP4 (${stat.size}).`
+        `R2 uploaded metadata (${head.ContentLength ?? 0} bytes, ${head.ContentType ?? "unknown"}) does not match verified MP4 (${stat.size} bytes).`
       );
     }
 
@@ -286,6 +360,138 @@ export async function deleteExportArtifactAndVerify(options: {
     }
   }
   return { deleted: true };
+}
+
+export async function headR2ObjectMetadata(objectKey: string): Promise<{
+  exists: boolean;
+  contentLength: number | null;
+  contentType: string | null;
+  etag: string | null;
+  lastModified: string | null;
+  sha256: string | null;
+}> {
+  const cfg = getR2Config();
+  if (!cfg) {
+    return {
+      exists: false,
+      contentLength: null,
+      contentType: null,
+      etag: null,
+      lastModified: null,
+      sha256: null,
+    };
+  }
+  const client = createR2Client(cfg);
+  try {
+    const res = await client.send(
+      new HeadObjectCommand({ Bucket: cfg.bucketName, Key: objectKey }),
+      { abortSignal: AbortSignal.timeout(10_000) }
+    );
+    return {
+      exists: true,
+      contentLength: res.ContentLength ?? null,
+      contentType: res.ContentType ?? null,
+      etag: res.ETag ?? null,
+      lastModified: res.LastModified ? res.LastModified.toISOString() : null,
+      sha256: res.Metadata?.["shortsuite-sha256"] ?? null,
+    };
+  } catch {
+    return {
+      exists: false,
+      contentLength: null,
+      contentType: null,
+      etag: null,
+      lastModified: null,
+      sha256: null,
+    };
+  }
+}
+
+export async function testR2BucketConnectivity(): Promise<{
+  ok: boolean;
+  configured: boolean;
+  missingVariables: string[];
+  bucketName: string | null;
+  latencyMs: number;
+  message: string;
+}> {
+  const validation = validateR2Configuration();
+  if (!validation.configured) {
+    return {
+      ok: false,
+      configured: false,
+      missingVariables: validation.missingVariables,
+      bucketName: validation.bucketName,
+      latencyMs: 0,
+      message: `Cloudflare R2 not configured (${validation.missingVariables.join(", ")} missing). Final MP4 cloud storage & signed R2 exports are blocked.`,
+    };
+  }
+
+  const cfg = getR2Config()!;
+  const client = createR2Client(cfg);
+  const probeKey = `users/_diagnostics/r2-health-${Date.now()}.txt`;
+  const probeBody = Buffer.from(`shortsuite-r2-probe:${new Date().toISOString()}`, "utf8");
+  const start = Date.now();
+
+  try {
+    await client.send(
+      new PutObjectCommand({
+        Bucket: cfg.bucketName,
+        Key: probeKey,
+        Body: probeBody,
+        ContentType: "text/plain",
+        ContentLength: probeBody.byteLength,
+      }),
+      { abortSignal: AbortSignal.timeout(12_000) }
+    );
+
+    const head = await client.send(
+      new HeadObjectCommand({ Bucket: cfg.bucketName, Key: probeKey }),
+      { abortSignal: AbortSignal.timeout(10_000) }
+    );
+    if (head.ContentLength !== probeBody.byteLength) {
+      throw new Error(`R2 probe byte mismatch (${head.ContentLength ?? 0} vs ${probeBody.byteLength}).`);
+    }
+
+    const signedUrl = await getSignedUrl(
+      client,
+      new GetObjectCommand({ Bucket: cfg.bucketName, Key: probeKey }),
+      { expiresIn: 60 }
+    );
+    const dlRes = await fetch(signedUrl, { signal: AbortSignal.timeout(10_000) });
+    if (!dlRes.ok) {
+      throw new Error(`Signed R2 URL returned HTTP ${dlRes.status}.`);
+    }
+
+    await client.send(
+      new DeleteObjectCommand({ Bucket: cfg.bucketName, Key: probeKey }),
+      { abortSignal: AbortSignal.timeout(10_000) }
+    );
+
+    return {
+      ok: true,
+      configured: true,
+      missingVariables: [],
+      bucketName: cfg.bucketName,
+      latencyMs: Date.now() - start,
+      message: `Verified PutObject, HeadObject, Presigned GET, and DeleteObject on R2 bucket "${cfg.bucketName}".`,
+    };
+  } catch (err) {
+    await client
+      .send(new DeleteObjectCommand({ Bucket: cfg.bucketName, Key: probeKey }))
+      .catch(() => {});
+    return {
+      ok: false,
+      configured: true,
+      missingVariables: [],
+      bucketName: cfg.bucketName,
+      latencyMs: Date.now() - start,
+      message:
+        err instanceof Error
+          ? err.message
+          : "Cloudflare R2 bucket probe failed.",
+    };
+  }
 }
 
 export async function ensureSevenDayLifecycleRule(): Promise<{ configured: boolean; message: string }> {

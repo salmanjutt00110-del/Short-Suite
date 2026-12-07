@@ -2,18 +2,42 @@
 
 import { useCallback, useEffect, useState } from "react";
 import {
+  Activity,
   AlertCircle,
   CheckCircle2,
   Loader2,
   Mail,
+  Play,
   RefreshCw,
   RotateCcw,
   Search,
+  Server,
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   Users,
 } from "lucide-react";
+
+export interface AdminInfraDiagnostic {
+  id:
+    | "supabase"
+    | "gemini"
+    | "groq"
+    | "unsplash"
+    | "pixabay"
+    | "tts"
+    | "ffmpeg"
+    | "worker"
+    | "r2";
+  label: string;
+  status: "healthy" | "degraded" | "unconfigured" | "failed";
+  configured: boolean;
+  latencyMs: number | null;
+  detail: string;
+  checkedAt: string;
+  lastSuccessAt: string | null;
+  lastError: string | null;
+}
 
 export interface AdminCreatorQuotaRow {
   user_id: string;
@@ -34,9 +58,11 @@ const PRESET_LIMITS = [3, 10, 12, 25] as const;
 
 export function AdminPanelClient({
   initialUsers,
+  initialDiagnostics = [],
   adminEmail,
 }: {
   initialUsers: AdminCreatorQuotaRow[];
+  initialDiagnostics?: AdminInfraDiagnostic[];
   adminEmail: string | null;
 }) {
   const [users, setUsers] = useState<AdminCreatorQuotaRow[]>(initialUsers);
@@ -65,6 +91,33 @@ export function AdminPanelClient({
 
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  // Admin Infrastructure Diagnostics
+  const [diagnostics, setDiagnostics] = useState<AdminInfraDiagnostic[]>(initialDiagnostics);
+  const [diagRunningTarget, setDiagRunningTarget] = useState<string | null>(null);
+
+  async function runDiagnosticProbe(target: "all" | AdminInfraDiagnostic["id"]) {
+    setDiagRunningTarget(target);
+    try {
+      const res = await fetch("/api/admin/diagnostics", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ target }),
+      });
+      const json = (await res.json()) as { allOverview?: AdminInfraDiagnostic[]; error?: string };
+      if (!res.ok) {
+        setErrorMessage(json.error || "Diagnostics check failed.");
+        return;
+      }
+      if (Array.isArray(json.allOverview)) {
+        setDiagnostics(json.allOverview);
+      }
+    } catch {
+      setErrorMessage("Network error running diagnostics probe.");
+    } finally {
+      setDiagRunningTarget(null);
+    }
+  }
 
   const loadUsers = useCallback(async (query: string) => {
     setLoading(true);
@@ -613,6 +666,92 @@ export function AdminPanelClient({
               })}
             </tbody>
           </table>
+        </div>
+      </section>
+
+      {/* Infrastructure Diagnostics & Live Provider Probes */}
+      <section className="ss-glass-panel rounded-2xl p-4 sm:p-6">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200/80 pb-4">
+          <div className="flex items-center gap-2.5">
+            <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#EEF4FF] text-[#2563EB]">
+              <Server className="h-4 w-4" aria-hidden="true" />
+            </span>
+            <div>
+              <h2 className="text-base font-bold text-[#0F172A] sm:text-lg">
+                Infrastructure Diagnostics (Live Connectivity Tests)
+              </h2>
+              <p className="text-xs text-[#475569]">
+                Admin-only live probes for AI, media, TTS, FFmpeg, Cloud Run worker &amp; Cloudflare R2 (keys never shown).
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            disabled={diagRunningTarget !== null}
+            onClick={() => void runDiagnosticProbe("all")}
+            className="ss-gradient-bg inline-flex min-h-[40px] items-center gap-1.5 rounded-full px-4 text-xs font-bold text-white disabled:opacity-60"
+          >
+            {diagRunningTarget === "all" ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Activity className="h-3.5 w-3.5" />
+            )}
+            Run All Live Tests
+          </button>
+        </div>
+
+        <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          {diagnostics.map((d) => {
+            const badgeStyle =
+              d.status === "healthy"
+                ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                : d.status === "degraded"
+                  ? "bg-amber-50 text-amber-800 border-amber-200"
+                  : d.status === "unconfigured"
+                    ? "bg-slate-100 text-slate-700 border-slate-200"
+                    : "bg-red-50 text-red-700 border-red-200";
+            return (
+              <div
+                key={d.id}
+                className="flex flex-col justify-between rounded-2xl border border-slate-200/80 bg-white/80 p-3.5"
+              >
+                <div>
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="text-xs font-bold text-[#0F172A]">{d.label}</div>
+                    <span
+                      className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-bold uppercase ${badgeStyle}`}
+                    >
+                      {d.status}
+                    </span>
+                  </div>
+                  <p className="mt-1.5 text-[11px] leading-relaxed text-[#475569]">{d.detail}</p>
+                </div>
+
+                <div className="mt-3 flex items-center justify-between border-t border-slate-100 pt-2.5 text-[10px] text-[#64748B]">
+                  <div>
+                    {d.latencyMs !== null ? `${d.latencyMs}ms` : "Not probed"}
+                    {d.lastSuccessAt
+                      ? ` • OK ${new Date(d.lastSuccessAt).toLocaleTimeString()}`
+                      : ""}
+                  </div>
+                  <button
+                    type="button"
+                    disabled={diagRunningTarget !== null}
+                    onClick={() => void runDiagnosticProbe(d.id)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-semibold text-[#2563EB] hover:border-[#2563EB] disabled:opacity-50"
+                  >
+                    {diagRunningTarget === d.id ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <Play className="h-3 w-3" />
+                    )}
+                    Test
+                  </button>
+                </div>
+              </div>
+            );
+          })}
         </div>
       </section>
     </div>

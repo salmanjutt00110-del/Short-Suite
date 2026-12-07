@@ -11,11 +11,15 @@ ENV NODE_ENV=production \
     SHORTSUITE_FORCE_CPU_ENCODER=true \
     MAX_CONCURRENT_RENDERS=2
 
-# Install real FFmpeg + FFprobe + system font & glyph dependencies for Latin, Devanagari, Arabic/Urdu
+# Install real FFmpeg + FFprobe + Python3 + Edge TTS + fontconfig + tsx for TypeScript aliases
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
+    python3 \
+    python3-pip \
     fontconfig \
     ca-certificates \
+    && pip3 install --no-cache-dir --break-system-packages edge-tts \
+    && npm install -g tsx \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -30,7 +34,7 @@ COPY config ./config
 COPY types ./types
 COPY lib ./lib
 COPY assets/fonts ./assets/fonts
-COPY public/audio/sfx ./public/audio/sfx
+COPY public/audio ./public/audio
 COPY worker/server.mjs ./worker/server.mjs
 
 # Register bundled TTF fonts with system fontconfig too
@@ -42,4 +46,4 @@ USER node
 
 EXPOSE 8080
 
-CMD ["node", "--experimental-strip-types", "worker/server.mjs"]
+CMD ["tsx", "worker/server.mjs"]

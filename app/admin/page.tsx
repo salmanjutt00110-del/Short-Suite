@@ -6,6 +6,7 @@ import {
 } from "@/components/AdminPanelClient";
 import { WorkspaceShell } from "@/components/WorkspaceShell";
 import { fetchMyDailyQuotaSnapshot, isAdminUser } from "@/lib/auth/admin";
+import { getFastDiagnosticOverview } from "@/lib/diagnostics/infra";
 import { requireAuthenticatedPage } from "@/lib/auth/session";
 import { createPageMetadata } from "@/lib/metadata";
 
@@ -69,6 +70,7 @@ export default async function AdminPage() {
     >
       <AdminPanelClient
         initialUsers={(usersData ?? []) as AdminCreatorQuotaRow[]}
+        initialDiagnostics={getFastDiagnosticOverview()}
         adminEmail={user.email ?? null}
       />
     </WorkspaceShell>

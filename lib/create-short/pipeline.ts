@@ -24,7 +24,7 @@ import { persistSelectedSceneAsset } from "@/lib/media/persist";
 import { computeManifestChecksum } from "@/lib/render/manifest-validator";
 import { computeBackendProductionEta } from "@/lib/render/eta";
 import { createAndDispatchRenderJob } from "@/lib/render/orchestrator";
-import { isR2Configured } from "@/lib/render/r2-storage";
+import { validateR2Configuration } from "@/lib/render/r2-storage";
 import { sanitizeLogMessage } from "@/lib/security/redaction";
 import type { AlignedWordTiming } from "@/lib/voice/aligner";
 import { runVoiceGenerationPipeline } from "@/lib/voice/pipeline";
@@ -169,7 +169,7 @@ export async function runCreateShortBackgroundPipeline(options: {
         userId,
         videoId,
         jobId,
-        stageKey: "media_discovery",
+        stageKey: "media_searching",
         status: "processing",
         progress: 16,
         message: `Finding real stock visuals across ${scenes.length} scenes`,
@@ -268,6 +268,21 @@ export async function runCreateShortBackgroundPipeline(options: {
           summary.unmetTargetNotice || "Stock media providers returned zero usable HD clips for this topic."
         );
       }
+
+      await updatePipelineProgress({
+        supabase,
+        userId,
+        videoId,
+        jobId,
+        stageKey: "media_completed",
+        status: "processing",
+        progress: 28,
+        message: `Matched ${matchedCount}/${scenes.length} verified stock visuals`,
+        durationSeconds: targetDur,
+        clipCount: scenes.length,
+        captionStyleId: captionSpec.id,
+        startedAtIso,
+      });
     }
 
     // STAGE B: Automatic Voiceover Generation + Real Word Timings
@@ -291,9 +306,9 @@ export async function runCreateShortBackgroundPipeline(options: {
         userId,
         videoId,
         jobId,
-        stageKey: "voice_generation",
+        stageKey: "voice_generating",
         status: "aligning",
-        progress: 34,
+        progress: 36,
         message: "Generating AI voiceover & word-level timings",
         durationSeconds: targetDur,
         clipCount: scenes.length,
@@ -350,7 +365,7 @@ export async function runCreateShortBackgroundPipeline(options: {
         userId,
         videoId,
         jobId,
-        stageKey: "audio_mix",
+        stageKey: "audio_mixing",
         status: "mixing_audio",
         progress: 50,
         message: "Matching background music, Studio SFX & EBU R128 loudness mix",
@@ -501,7 +516,7 @@ export async function runCreateShortBackgroundPipeline(options: {
         userId,
         videoId,
         jobId,
-        stageKey: "captions_sync",
+        stageKey: "caption_rendering",
         status: "generating_captions",
         progress: 62,
         message: `Synchronizing ${captionSpec.name} animated captions`,
@@ -687,7 +702,7 @@ export async function runCreateShortBackgroundPipeline(options: {
       userId,
       videoId,
       jobId,
-      stageKey: "video_render",
+      stageKey: "video_rendering",
       status: "encoding",
       progress: 72,
       message: "Dispatching 1080×1920 MP4 composition & FFprobe verification",
@@ -698,12 +713,13 @@ export async function runCreateShortBackgroundPipeline(options: {
       telemetry: { packageId: pkgRow.id, matchedScenes: scenes.filter((s) => s.selected_media_asset_id).length },
     });
 
+    const r2Val = validateR2Configuration();
     const hasStorageTarget =
-      isR2Configured() || process.env.SHORTSUITE_ALLOW_LOCAL_EXPORT_STAGING === "true";
+      r2Val.configured || process.env.SHORTSUITE_ALLOW_LOCAL_EXPORT_STAGING === "true";
 
     if (!hasStorageTarget) {
       throw new Error(
-        `All assets prepared (script, ${scenes.filter((s) => s.selected_media_asset_id).length} clips, voiceover, audio mix & captions ready), but final MP4 storage requires Cloudflare R2 credentials or SHORTSUITE_ALLOW_LOCAL_EXPORT_STAGING=true.`
+        `All creative assets are saved (script, ${scenes.filter((s) => s.selected_media_asset_id).length} clips, voiceover, audio mix & captions ready), but final video storage requires Cloudflare R2 (${r2Val.missingVariables.join(", ")}).`
       );
     }
 

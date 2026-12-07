@@ -5,7 +5,7 @@ import type { RenderProgressEvent } from "@/lib/render/compositor";
 import { validateAndResolveRenderManifest } from "@/lib/render/manifest-validator";
 import { RenderPipelineError } from "@/lib/render/media-resolver";
 import { DEFAULT_RENDER_PROFILE } from "@/lib/render/profiles";
-import { isR2Configured } from "@/lib/render/r2-storage";
+import { isR2Configured, validateR2Configuration } from "@/lib/render/r2-storage";
 import { sanitizeLogMessage } from "@/lib/security/redaction";
 import type { Database, Json, VideoRenderRow } from "@/types/database";
 
@@ -126,6 +126,25 @@ export async function runRenderJobLifecycle(options: {
   const { client, isAdmin } = resolveRenderClient(options.supabase);
 
   try {
+    // Distributed worker lock check: prevent two Cloud Run / local workers running the same render simultaneously
+    const { data: lockRow } = await client
+      .from("video_renders")
+      .select("status, locked_at, max_retries")
+      .eq("id", options.renderId)
+      .maybeSingle();
+
+    if (lockRow) {
+      if (["completed", "cancelled", "expired"].includes(lockRow.status)) {
+        return;
+      }
+      if (lockRow.locked_at && lockRow.status !== "queued" && lockRow.status !== "pending") {
+        const lockAgeMs = Date.now() - new Date(lockRow.locked_at).getTime();
+        if (Number.isFinite(lockAgeMs) && lockAgeMs < 8 * 60_000) {
+          return;
+        }
+      }
+    }
+
     const startedAt = new Date().toISOString();
     if (isAdmin) {
       await Promise.all([
@@ -144,7 +163,7 @@ export async function runRenderJobLifecycle(options: {
           .eq("id", options.renderJobId),
         client
           .from("videos")
-          .update({ status: "processing" })
+          .update({ status: "processing", production_stage: "video_rendering" })
           .eq("id", options.videoId)
           .eq("user_id", options.userId),
       ]);
@@ -159,13 +178,7 @@ export async function runRenderJobLifecycle(options: {
       });
     }
 
-    const { data: renderInit } = await client
-      .from("video_renders")
-      .select("max_retries")
-      .eq("id", options.renderId)
-      .single();
-
-    const maxRetries = renderInit?.max_retries ?? 2;
+    const maxRetries = lockRow?.max_retries ?? 2;
     let attempt = 0;
 
     while (attempt <= maxRetries) {
@@ -498,10 +511,11 @@ export async function createAndDispatchRenderJob(options: {
   const allowLocal =
     options.allowLocalStagingFallback ||
     process.env.SHORTSUITE_ALLOW_LOCAL_EXPORT_STAGING === "true";
-  if (!isR2Configured() && !allowLocal) {
+  const r2Check = validateR2Configuration();
+  if (!r2Check.configured && !allowLocal) {
     throw new RenderPipelineError(
       "R2_UPLOAD_FAILED",
-      "Cloudflare R2 bucket credentials (R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET_NAME) are not configured yet.",
+      `Cloudflare R2 credentials (${r2Check.missingVariables.join(", ")}) are not configured yet.`,
       { httpStatus: 503 }
     );
   }

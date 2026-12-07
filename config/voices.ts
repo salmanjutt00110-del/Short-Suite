@@ -125,6 +125,83 @@ const RAW_VOICE_CATALOG: Array<
     previewSupported: true,
   },
 
+  // English Backup & Expressive Voices — Microsoft Edge Neural TTS
+  {
+    id: "en-US-AndrewNeural",
+    voiceId: "en-US-AndrewNeural",
+    name: "Andrew",
+    displayName: "Andrew (Edge Deep Male)",
+    provider: "edge_tts",
+    providerLabel: "Edge Neural TTS",
+    language: "English",
+    locale: "en-US",
+    gender: "Male",
+    tone: "Confident Warm Narration",
+    accent: "American English",
+    bestFor: "Documentaries, Motivation, Facts (Cloud Fallback)",
+    sampleLine:
+      "Most creators spend three hours editing every short. Watch how one workflow builds a complete reel fast.",
+    supportedControls: {
+      speed: true,
+      minRate: 0.75,
+      maxRate: 1.4,
+      defaultRate: 1.0,
+      pitch: false,
+    },
+    availabilityStatus: "available",
+    previewSupported: true,
+  },
+  {
+    id: "en-US-AriaNeural",
+    voiceId: "en-US-AriaNeural",
+    name: "Aria",
+    displayName: "Aria (Edge Crisp Female)",
+    provider: "edge_tts",
+    providerLabel: "Edge Neural TTS",
+    language: "English",
+    locale: "en-US",
+    gender: "Female",
+    tone: "Dynamic Storyteller",
+    accent: "American English",
+    bestFor: "Mind-Blowing Facts, Psychology, Explain-It Reels",
+    sampleLine:
+      "Your brain forgets seventy percent of routine days, yet remembers one vivid visual hook for years.",
+    supportedControls: {
+      speed: true,
+      minRate: 0.75,
+      maxRate: 1.4,
+      defaultRate: 1.0,
+      pitch: false,
+    },
+    availabilityStatus: "available",
+    previewSupported: true,
+  },
+  {
+    id: "en-GB-SoniaNeural",
+    voiceId: "en-GB-SoniaNeural",
+    name: "Sonia",
+    displayName: "Sonia (Edge British Female)",
+    provider: "edge_tts",
+    providerLabel: "Edge Neural TTS",
+    language: "English",
+    locale: "en-GB",
+    gender: "Female",
+    tone: "Editorial Documentary",
+    accent: "British English",
+    bestFor: "Quiet Luxury, Science Explainers, History",
+    sampleLine:
+      "A single teaspoon of neutron star matter weighs more than every mountain range on Earth.",
+    supportedControls: {
+      speed: true,
+      minRate: 0.75,
+      maxRate: 1.4,
+      defaultRate: 1.0,
+      pitch: false,
+    },
+    availabilityStatus: "available",
+    previewSupported: true,
+  },
+
   // Hindi — Microsoft Edge Neural TTS
   {
     id: "hi-IN-SwaraNeural",
@@ -489,6 +566,91 @@ export function getAvailableVoices(language?: string | null): VoiceCatalogEntry[
   const available = VOICE_CATALOG.filter((v) => v.availabilityStatus === "available");
   if (!language || language === "All") return available;
   return available.filter((v) => v.language.toLowerCase() === language.toLowerCase());
+}
+
+const GOOGLE_TTS_FALLBACK_MAP: Record<string, { voiceId: string; locale: string; gender: "Male" | "Female" }> = {
+  English: { voiceId: "en-US-Neural2-D", locale: "en-US", gender: "Male" },
+  "English-Female": { voiceId: "en-US-Neural2-F", locale: "en-US", gender: "Female" },
+  "English-GB": { voiceId: "en-GB-Neural2-A", locale: "en-GB", gender: "Female" },
+  Hindi: { voiceId: "hi-IN-Wavenet-A", locale: "hi-IN", gender: "Female" },
+  Spanish: { voiceId: "es-ES-Neural2-A", locale: "es-ES", gender: "Female" },
+  Arabic: { voiceId: "ar-XA-Wavenet-B", locale: "ar-XA", gender: "Male" },
+  French: { voiceId: "fr-FR-Neural2-A", locale: "fr-FR", gender: "Female" },
+  German: { voiceId: "de-DE-Neural2-F", locale: "de-DE", gender: "Female" },
+};
+
+/**
+ * Returns an ordered fallback synthesis chain for a requested voice:
+ * 1) Exact requested voice
+ * 2) Matching language/accent Edge TTS voice(s) when Kokoro or primary voice fails
+ * 3) Optional Google Cloud TTS entry when GOOGLE_TTS_API_KEY is configured
+ */
+export function getFallbackVoiceChain(
+  primaryVoice: VoiceCatalogEntry,
+  options?: { includeGoogleTts?: boolean }
+): VoiceCatalogEntry[] {
+  const chain: VoiceCatalogEntry[] = [primaryVoice];
+  const seenIds = new Set<string>([primaryVoice.id]);
+
+  const edgeCandidates = VOICE_CATALOG.filter(
+    (v) =>
+      v.provider === "edge_tts" &&
+      v.availabilityStatus === "available" &&
+      v.language === primaryVoice.language &&
+      !seenIds.has(v.id)
+  ).sort((a, b) => {
+    const scoreA =
+      (a.locale === primaryVoice.locale ? 2 : 0) + (a.gender === primaryVoice.gender ? 1 : 0);
+    const scoreB =
+      (b.locale === primaryVoice.locale ? 2 : 0) + (b.gender === primaryVoice.gender ? 1 : 0);
+    return scoreB - scoreA;
+  });
+
+  for (const cand of edgeCandidates) {
+    seenIds.add(cand.id);
+    chain.push(cand);
+  }
+
+  if (options?.includeGoogleTts) {
+    const mapKey =
+      primaryVoice.locale === "en-GB"
+        ? "English-GB"
+        : primaryVoice.language === "English" && primaryVoice.gender === "Female"
+          ? "English-Female"
+          : primaryVoice.language;
+    const g = GOOGLE_TTS_FALLBACK_MAP[mapKey];
+    if (g && !seenIds.has(g.voiceId)) {
+      chain.push({
+        id: g.voiceId,
+        voiceId: g.voiceId,
+        name: g.voiceId,
+        displayName: `${primaryVoice.language} Neural (Google Cloud TTS)`,
+        label: `${g.voiceId} (Google Cloud TTS)`,
+        engine: `Google Cloud TTS — ${g.locale}`,
+        provider: "google_tts",
+        providerLabel: "Google Cloud TTS",
+        language: primaryVoice.language,
+        locale: g.locale,
+        gender: g.gender,
+        tone: primaryVoice.tone,
+        accent: primaryVoice.accent,
+        bestFor: primaryVoice.bestFor,
+        sampleLine: primaryVoice.sampleLine,
+        supportedControls: {
+          speed: true,
+          minRate: 0.7,
+          maxRate: 1.5,
+          defaultRate: 1.0,
+          pitch: false,
+        },
+        availabilityStatus: "available",
+        previewSupported: true,
+        isPrimaryLanguage: primaryVoice.language === "English",
+      });
+    }
+  }
+
+  return chain;
 }
 
 /** Compatibility alias preserved for Phase 01-04 imports */

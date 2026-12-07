@@ -1,14 +1,139 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { Database, Json, VoiceGenerationRow } from "@/types/database";
-import { getVoiceById, type VoiceCatalogEntry } from "@/config/voices";
+import {
+  getFallbackVoiceChain,
+  getVoiceById,
+  type VoiceCatalogEntry,
+} from "@/config/voices";
 import { sanitizeLogMessage } from "@/lib/security/redaction";
 import { prepareScriptForSpeech } from "@/lib/voice/normalizer";
 import { clampSpeechSpeed, synthesizeWithKokoro } from "@/lib/voice/kokoro";
 import { synthesizeWithEdgeTts, type EdgeWordBoundaryEvent } from "@/lib/voice/edge-tts";
-import { synthesizeWithGoogleCloudTts } from "@/lib/voice/google-tts";
+import {
+  isGoogleCloudTtsConfigured,
+  synthesizeWithGoogleCloudTts,
+} from "@/lib/voice/google-tts";
 import { inspectAudioBuffer } from "@/lib/voice/audio-inspect";
 import { generateWordLevelAlignment } from "@/lib/voice/aligner";
 import { uploadPrivateVoiceArtifacts } from "@/lib/voice/storage";
+
+export interface ExecutedTtsResult {
+  effectiveVoice: VoiceCatalogEntry;
+  fallbackUsed: boolean;
+  attempts: Array<{ provider: string; voiceId: string; error?: string }>;
+  audioBuffer: Buffer;
+  format: "wav" | "mp3";
+  mimeType: "audio/wav" | "audio/mpeg";
+  durationSeconds: number;
+  sampleRate: number;
+  chunkCount: number;
+  edgeWordEvents?: EdgeWordBoundaryEvent[];
+}
+
+export async function executeTtsWithFallback(options: {
+  primaryVoice: VoiceCatalogEntry;
+  normalizedScript: string;
+  speechRate: number;
+  previewSingleChunk?: boolean;
+  onAttemptFailed?: (info: { provider: string; voiceId: string; message: string }) => Promise<void> | void;
+}): Promise<ExecutedTtsResult> {
+  const chain = getFallbackVoiceChain(options.primaryVoice, {
+    includeGoogleTts: isGoogleCloudTtsConfigured(),
+  });
+  const attempts: ExecutedTtsResult["attempts"] = [];
+
+  for (let i = 0; i < chain.length; i++) {
+    const cand = chain[i]!;
+    const candRate = Number(
+      Math.max(
+        cand.supportedControls.minRate,
+        Math.min(cand.supportedControls.maxRate, clampSpeechSpeed(options.speechRate))
+      ).toFixed(2)
+    );
+    const prepared = prepareScriptForSpeech(
+      options.normalizedScript,
+      cand.provider === "kokoro" ? 320 : 420
+    );
+    const chunks = options.previewSingleChunk ? prepared.chunks.slice(0, 1) : prepared.chunks;
+
+    try {
+      let audioBuffer: Buffer;
+      let format: "wav" | "mp3" = "wav";
+      let mimeType: "audio/wav" | "audio/mpeg" = "audio/wav";
+      let durationSeconds = 0;
+      let sampleRate = 24000;
+      let edgeWordEvents: EdgeWordBoundaryEvent[] | undefined;
+
+      if (cand.provider === "kokoro") {
+        const res = await synthesizeWithKokoro({
+          chunks,
+          voiceId: cand.voiceId,
+          speechRate: candRate,
+          timeoutMs: options.previewSingleChunk ? 60000 : 120000,
+        });
+        audioBuffer = res.audioBuffer;
+        format = res.format;
+        mimeType = res.mimeType;
+        durationSeconds = res.durationSeconds;
+        sampleRate = res.sampleRate;
+      } else if (cand.provider === "edge_tts") {
+        const res = await synthesizeWithEdgeTts({
+          chunks,
+          voiceId: cand.voiceId,
+          speechRate: candRate,
+          timeoutMs: options.previewSingleChunk ? 25000 : 60000,
+        });
+        audioBuffer = res.audioBuffer;
+        format = res.format;
+        mimeType = res.mimeType;
+        durationSeconds = res.durationSeconds;
+        sampleRate = res.sampleRate;
+        edgeWordEvents = res.wordEvents;
+      } else {
+        const res = await synthesizeWithGoogleCloudTts({
+          text: options.previewSingleChunk ? chunks[0] || prepared.normalizedScript : prepared.normalizedScript,
+          voiceId: cand.voiceId,
+          languageCode: cand.locale,
+          speakingRate: candRate,
+        });
+        const inspected = await inspectAudioBuffer(res.audioBuffer, "mp3");
+        audioBuffer = res.audioBuffer;
+        format = "mp3";
+        mimeType = "audio/mpeg";
+        durationSeconds = inspected.durationSeconds;
+        sampleRate = inspected.sampleRate;
+      }
+
+      if (!audioBuffer || audioBuffer.length < 256 || !Number.isFinite(durationSeconds) || durationSeconds <= 0) {
+        throw new Error(`TTS provider "${cand.provider}" returned empty or zero-duration audio.`);
+      }
+
+      attempts.push({ provider: cand.provider, voiceId: cand.voiceId });
+      return {
+        effectiveVoice: cand,
+        fallbackUsed: i > 0,
+        attempts,
+        audioBuffer,
+        format,
+        mimeType,
+        durationSeconds,
+        sampleRate,
+        chunkCount: chunks.length,
+        edgeWordEvents,
+      };
+    } catch (err) {
+      const msg = sanitizeLogMessage(err instanceof Error ? err.message : "TTS provider failed.");
+      attempts.push({ provider: cand.provider, voiceId: cand.voiceId, error: msg });
+      await options.onAttemptFailed?.({ provider: cand.provider, voiceId: cand.voiceId, message: msg });
+    }
+  }
+
+  const lastReason = attempts[attempts.length - 1]?.error || "All configured TTS engines are unavailable.";
+  throw new VoicePipelineError(
+    `Voice generation unavailable in this runtime (${attempts.map((a) => a.provider).join(" -> ")}): ${lastReason}`,
+    503
+  );
+}
 
 export interface VoicePipelineResult {
   voiceGeneration: VoiceGenerationRow;
@@ -217,74 +342,80 @@ export async function runVoiceGenerationPipeline(options: {
     `${options.reason ? `[${options.reason}] ` : ""}Synthesizing ${prepared.wordCount} words (${prepared.chunks.length} chunks) via ${voice.provider} (${voice.voiceId} @ ${clampedRate}x).`
   );
 
-  // 5. Real TTS synthesis
+  // 5. Real TTS synthesis with deterministic provider fallback (Kokoro -> Edge Neural TTS -> Google Cloud TTS)
   const synthStart = performance.now();
+  let effectiveVoice = voice;
   let audioBuffer: Buffer;
   let audioFormat: "wav" | "mp3" = "wav";
-  let mimeType = "audio/wav";
+  let mimeType: "audio/wav" | "audio/mpeg" = "audio/wav";
   let durationSeconds = 0;
   let sampleRate = 24000;
+  let chunkCount = prepared.chunks.length;
   let edgeWordEvents: EdgeWordBoundaryEvent[] | undefined;
 
   try {
-    if (voice.provider === "kokoro") {
-      const res = await synthesizeWithKokoro({
-        chunks: prepared.chunks,
-        voiceId: voice.voiceId,
-        speechRate: clampedRate,
-      });
-      audioBuffer = res.audioBuffer;
-      audioFormat = res.format;
-      mimeType = res.mimeType;
-      durationSeconds = res.durationSeconds;
-      sampleRate = res.sampleRate;
-    } else if (voice.provider === "edge_tts") {
-      const res = await synthesizeWithEdgeTts({
-        chunks: prepared.chunks,
-        voiceId: voice.voiceId,
-        speechRate: clampedRate,
-      });
-      audioBuffer = res.audioBuffer;
-      audioFormat = res.format;
-      mimeType = res.mimeType;
-      durationSeconds = res.durationSeconds;
-      sampleRate = res.sampleRate;
-      edgeWordEvents = res.wordEvents;
-    } else {
-      const res = await synthesizeWithGoogleCloudTts({
-        text: prepared.normalizedScript,
-        voiceId: voice.voiceId,
-        languageCode: voice.locale,
-        speakingRate: clampedRate,
-      });
-      const inspected = await inspectAudioBuffer(res.audioBuffer, "mp3");
-      audioBuffer = res.audioBuffer;
-      audioFormat = "mp3";
-      mimeType = res.mimeType;
-      durationSeconds = inspected.durationSeconds;
-      sampleRate = inspected.sampleRate;
+    const synthResult = await executeTtsWithFallback({
+      primaryVoice: voice,
+      normalizedScript: prepared.normalizedScript,
+      speechRate: clampedRate,
+      onAttemptFailed: async ({ provider, voiceId: attemptedVoiceId, message }) => {
+        await appendJobLog(
+          supabase,
+          userId,
+          jobId,
+          "warn",
+          `TTS fallback triggered from ${provider} (${attemptedVoiceId}): ${message}`
+        );
+      },
+    });
+    effectiveVoice = synthResult.effectiveVoice;
+    audioBuffer = synthResult.audioBuffer;
+    audioFormat = synthResult.format;
+    mimeType = synthResult.mimeType;
+    durationSeconds = synthResult.durationSeconds;
+    sampleRate = synthResult.sampleRate;
+    chunkCount = synthResult.chunkCount;
+    edgeWordEvents = synthResult.edgeWordEvents;
+
+    if (synthResult.fallbackUsed) {
+      await appendJobLog(
+        supabase,
+        userId,
+        jobId,
+        "info",
+        `Switched voice engine to ${effectiveVoice.provider} (${effectiveVoice.voiceId}) after primary fallback.`
+      );
     }
   } catch (err) {
     const message = err instanceof Error ? err.message : "TTS synthesis failed.";
-    return failJobAndRecord(message, 502);
+    return failJobAndRecord(message, err instanceof VoicePipelineError ? err.status : 502);
   }
 
   const synthesisMs = Math.round(performance.now() - synthStart);
 
-  // 6. Transition job & voice record to aligning
+  // 6. Transition job & voice record to aligning (persisting ACTUAL provider + voice metadata)
   await Promise.all([
     supabase
       .from("generation_jobs")
       .update({
         status: "aligning",
         progress: 65,
-        current_step: `Audio ready (${durationSeconds.toFixed(2)}s). Running real word-level alignment.`,
+        provider: effectiveVoice.provider,
+        model: effectiveVoice.voiceId,
+        current_step: `Audio ready (${durationSeconds.toFixed(2)}s via ${effectiveVoice.providerLabel}). Running word-level alignment.`,
       })
       .eq("id", jobId)
       .eq("user_id", userId),
     supabase
       .from("voice_generations")
       .update({
+        provider: effectiveVoice.provider,
+        voice_id: effectiveVoice.voiceId,
+        voice_name: effectiveVoice.displayName,
+        locale: effectiveVoice.locale,
+        audio_format: audioFormat,
+        mime_type: mimeType,
+        chunk_count: chunkCount,
         alignment_status: "aligning",
         duration_seconds: durationSeconds,
         sample_rate: sampleRate,
@@ -297,7 +428,7 @@ export async function runVoiceGenerationPipeline(options: {
       userId,
       jobId,
       "info",
-      `TTS complete in ${synthesisMs}ms: ${audioFormat.toUpperCase()}, ${durationSeconds}s, ${audioBuffer.length} bytes @ ${sampleRate} Hz.`
+      `TTS complete via ${effectiveVoice.provider}:${effectiveVoice.voiceId} in ${synthesisMs}ms: ${audioFormat.toUpperCase()}, ${durationSeconds}s, ${audioBuffer.length} bytes @ ${sampleRate} Hz.`
     ),
   ]);
 
@@ -345,19 +476,21 @@ export async function runVoiceGenerationPipeline(options: {
     user_id: userId,
     video_id: videoId,
     asset_type: "audio_voiceover",
-    source: voice.provider,
+    source: effectiveVoice.provider,
     provider_asset_id: generationId,
     storage_bucket: uploaded.bucket,
     storage_path: uploaded.audioPath,
     duration_seconds: durationSeconds,
     file_size_bytes: audioBuffer.length,
     sample_rate: sampleRate,
-    attribution_text: `${voice.providerLabel} — ${voice.displayName} (${voice.locale})`,
+    attribution_text: `${effectiveVoice.providerLabel} — ${effectiveVoice.displayName} (${effectiveVoice.locale})`,
     license_metadata: {
-      provider: voice.provider,
-      voice_id: voice.voiceId,
-      language: voice.language,
-      locale: voice.locale,
+      provider: effectiveVoice.provider,
+      voice_id: effectiveVoice.voiceId,
+      requested_voice_id: voice.voiceId,
+      fallback_used: effectiveVoice.id !== voice.id,
+      language: effectiveVoice.language,
+      locale: effectiveVoice.locale,
       speech_rate: clampedRate,
       alignment_provider: alignment.alignmentProvider,
       alignment_status: alignment.alignmentStatus,
@@ -411,7 +544,7 @@ export async function runVoiceGenerationPipeline(options: {
       .from("videos")
       .update({
         selected_voice_generation_id: generationId,
-        voice_preference: voice.id,
+        voice_preference: effectiveVoice.id,
         voice_approved_at: null,
       })
       .eq("id", videoId)
@@ -447,7 +580,7 @@ export async function runVoiceGenerationPipeline(options: {
       fileSizeBytes: audioBuffer.length,
       sampleRate,
       wordCount: alignment.words.length,
-      chunkCount: prepared.chunks.length,
+      chunkCount,
       alignmentProvider: alignment.alignmentProvider,
     },
   };

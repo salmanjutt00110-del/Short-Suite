@@ -3,9 +3,17 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { getVoiceWorkerConfig } from "@/lib/supabase/env";
 import { inspectAudioBuffer, mergeAudioChunksWithFfmpeg } from "@/lib/voice/audio-inspect";
 
 const execFileAsync = promisify(execFile);
+
+export class EdgeTtsUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "EdgeTtsUnavailableError";
+  }
+}
 
 export interface EdgeWordBoundaryEvent {
   text: string;
@@ -38,9 +46,83 @@ export function formatEdgeSpeechRate(speechRate: number): string {
   return pct >= 0 ? `+${pct}%` : `${pct}%`;
 }
 
-function getPythonBinary(): string {
+async function getPythonBinary(): Promise<string> {
   const configured = process.env.PYTHON_BINARY?.trim();
-  return configured && configured.length > 0 ? configured : "python";
+  if (configured && configured.length > 0) return configured;
+
+  const candidates = process.platform === "win32" ? ["python", "python3"] : ["python3", "python"];
+  for (const bin of candidates) {
+    try {
+      await execFileAsync(bin, ["--version"], { timeout: 3000 });
+      return bin;
+    } catch {
+      // Try next python binary candidate
+    }
+  }
+  throw new EdgeTtsUnavailableError(
+    "Python runtime is unavailable for Edge TTS in this execution environment."
+  );
+}
+
+async function synthesizeEdgeViaExternalWorker(options: {
+  chunks: string[];
+  voiceId: string;
+  speechRate: number;
+  timeoutMs: number;
+}): Promise<EdgeTtsSynthesisResult | null> {
+  const worker = getVoiceWorkerConfig();
+  if (!worker) return null;
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), options.timeoutMs);
+
+  try {
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (worker.token) {
+      headers.Authorization = `Bearer ${worker.token}`;
+    }
+
+    const res = await fetch(`${worker.url}/synthesize`, {
+      method: "POST",
+      headers,
+      signal: controller.signal,
+      body: JSON.stringify({
+        provider: "edge_tts",
+        voice_id: options.voiceId,
+        speed: options.speechRate,
+        chunks: options.chunks,
+      }),
+    });
+
+    if (!res.ok) {
+      const detail = await res.text().catch(() => "");
+      throw new Error(`Voice worker Edge TTS failed (${res.status}): ${detail || "Synthesis error"}`);
+    }
+
+    const payload = (await res.json()) as {
+      audioBase64?: string;
+      wordEvents?: EdgeWordBoundaryEvent[];
+      model?: string;
+    };
+    if (!payload.audioBase64) {
+      throw new Error("Voice worker did not return Edge TTS audioBase64.");
+    }
+
+    const audioBuffer = Buffer.from(payload.audioBase64, "base64");
+    const inspected = await inspectAudioBuffer(audioBuffer, "mp3");
+    return {
+      audioBuffer,
+      format: "mp3",
+      mimeType: "audio/mpeg",
+      durationSeconds: inspected.durationSeconds,
+      sampleRate: inspected.sampleRate,
+      wordEvents: Array.isArray(payload.wordEvents) ? payload.wordEvents : [],
+      chunkCount: options.chunks.length,
+      model: payload.model || `edge-tts:${options.voiceId}`,
+    };
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 const EDGE_PYTHON_RUNNER = `
@@ -137,6 +219,24 @@ export async function synthesizeWithEdgeTts(options: {
 
   const rateStr = formatEdgeSpeechRate(options.speechRate);
   const timeoutMs = options.timeoutMs ?? 45000;
+
+  const externalResult = await synthesizeEdgeViaExternalWorker({
+    chunks: options.chunks,
+    voiceId: options.voiceId,
+    speechRate: options.speechRate,
+    timeoutMs,
+  });
+  if (externalResult) {
+    return externalResult;
+  }
+
+  if (process.env.VERCEL === "1") {
+    throw new EdgeTtsUnavailableError(
+      "Edge TTS Python runtime requires the dedicated Cloud Run / Voice Worker on Vercel."
+    );
+  }
+
+  const pythonBin = await getPythonBinary();
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "shortsuite-edge-"));
 
   try {
@@ -157,7 +257,7 @@ export async function synthesizeWithEdgeTts(options: {
     let stdout = "";
     try {
       const execRes = await execFileAsync(
-        getPythonBinary(),
+        pythonBin,
         [runnerPath, payloadPath, tmpDir],
         {
           timeout: timeoutMs,
@@ -167,11 +267,16 @@ export async function synthesizeWithEdgeTts(options: {
       );
       stdout = execRes.stdout;
     } catch (error) {
-      const err = error as { killed?: boolean; signal?: string; stderr?: string; message?: string };
+      const err = error as { code?: string; killed?: boolean; signal?: string; stderr?: string; message?: string };
       if (err.killed || err.signal === "SIGTERM") {
         throw new Error(`Edge TTS timed out after ${Math.round(timeoutMs / 1000)}s.`);
       }
       const detail = (err.stderr || err.message || "Edge TTS execution failed").trim();
+      if (err.code === "ENOENT" || /No module named ['"]edge_tts['"]/i.test(detail)) {
+        throw new EdgeTtsUnavailableError(
+          "Python edge-tts module is not installed in this runtime environment."
+        );
+      }
       throw new Error(`Edge TTS synthesis error (${options.voiceId}): ${detail}`);
     }
 

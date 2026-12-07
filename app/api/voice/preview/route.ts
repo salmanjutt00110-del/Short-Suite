@@ -5,8 +5,8 @@ import { checkRateLimit } from "@/lib/security/rate-limit";
 import { sanitizeLogMessage } from "@/lib/security/redaction";
 import { VoicePreviewRequestSchema } from "@/lib/voice/schemas";
 import { prepareScriptForSpeech } from "@/lib/voice/normalizer";
-import { clampSpeechSpeed, synthesizeWithKokoro } from "@/lib/voice/kokoro";
-import { synthesizeWithEdgeTts } from "@/lib/voice/edge-tts";
+import { clampSpeechSpeed } from "@/lib/voice/kokoro";
+import { executeTtsWithFallback, VoicePipelineError } from "@/lib/voice/pipeline";
 import {
   buildPreviewCacheKey,
   getCachedPreview,
@@ -89,69 +89,41 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    let audioBuffer: Buffer;
-    let mimeType: "audio/wav" | "audio/mpeg";
-    let format: "wav" | "mp3";
-    let durationSeconds: number;
-    let sampleRate: number;
-
-    if (voice.provider === "kokoro") {
-      const res = await synthesizeWithKokoro({
-        chunks: prepared.chunks.slice(0, 1),
-        voiceId: voice.voiceId,
-        speechRate,
-        timeoutMs: 60000,
-      });
-      audioBuffer = res.audioBuffer;
-      mimeType = res.mimeType;
-      format = res.format;
-      durationSeconds = res.durationSeconds;
-      sampleRate = res.sampleRate;
-    } else if (voice.provider === "edge_tts") {
-      const res = await synthesizeWithEdgeTts({
-        chunks: prepared.chunks.slice(0, 1),
-        voiceId: voice.voiceId,
-        speechRate,
-        timeoutMs: 25000,
-      });
-      audioBuffer = res.audioBuffer;
-      mimeType = res.mimeType;
-      format = res.format;
-      durationSeconds = res.durationSeconds;
-      sampleRate = res.sampleRate;
-    } else {
-      return NextResponse.json(
-        { error: "Preview not enabled for inactive provider." },
-        { status: 400 }
-      );
-    }
-
-    setCachedPreview(cacheKey, {
-      audioBuffer,
-      mimeType,
-      format,
-      durationSeconds,
-      sampleRate,
+    const synth = await executeTtsWithFallback({
+      primaryVoice: voice,
+      normalizedScript: prepared.normalizedScript,
+      speechRate,
+      previewSingleChunk: true,
     });
 
-    return new NextResponse(new Uint8Array(audioBuffer), {
+    setCachedPreview(cacheKey, {
+      audioBuffer: synth.audioBuffer,
+      mimeType: synth.mimeType,
+      format: synth.format,
+      durationSeconds: synth.durationSeconds,
+      sampleRate: synth.sampleRate,
+    });
+
+    return new NextResponse(new Uint8Array(synth.audioBuffer), {
       status: 200,
       headers: {
-        "Content-Type": mimeType,
-        "Content-Length": String(audioBuffer.length),
+        "Content-Type": synth.mimeType,
+        "Content-Length": String(synth.audioBuffer.length),
         "Cache-Control": "private, max-age=1800",
         "X-Voice-Preview-Cache": "MISS",
-        "X-Voice-Provider": voice.provider,
-        "X-Voice-Id": voice.voiceId,
-        "X-Voice-Duration": String(durationSeconds),
-        "X-Voice-Sample-Rate": String(sampleRate),
+        "X-Voice-Provider": synth.effectiveVoice.provider,
+        "X-Voice-Id": synth.effectiveVoice.voiceId,
+        "X-Voice-Fallback": synth.fallbackUsed ? "true" : "false",
+        "X-Voice-Duration": String(synth.durationSeconds),
+        "X-Voice-Sample-Rate": String(synth.sampleRate),
       },
     });
   } catch (err) {
     const message = sanitizeLogMessage(
       err instanceof Error ? err.message : "Voice preview synthesis failed."
     );
+    const status = err instanceof VoicePipelineError ? err.status : 502;
     console.error("[api/voice/preview]", message);
-    return NextResponse.json({ error: message }, { status: 502 });
+    return NextResponse.json({ error: message }, { status });
   }
 }

@@ -38,8 +38,10 @@ export default async function CreateShortPage(props: {
     blockers: {
       missingServiceRoleKey: false,
       missingR2OrStaging: false,
+      missingR2Variables: [],
       missingCloudRunWorker: false,
     },
+    audioMixDetails: null,
     result: null,
     recentDrafts: [],
   };
@@ -68,6 +70,7 @@ export default async function CreateShortPage(props: {
         overallStage: statusPayload.overallStage,
         overallProgress: statusPayload.overallProgress,
         blockers: statusPayload.blockers,
+        audioMixDetails: statusPayload.audioMixDetails,
         result: statusPayload.result,
         recentDrafts: [],
       };
@@ -98,7 +101,7 @@ export default async function CreateShortPage(props: {
       isAdmin={adminFlag}
       dailyQuota={quota}
     >
-      <CreateShortWizard initial={initial} initialQuota={quota} />
+      <CreateShortWizard initial={initial} initialQuota={quota} isAdmin={adminFlag} />
     </WorkspaceShell>
   );
 }

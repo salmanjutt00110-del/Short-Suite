@@ -248,12 +248,26 @@ export function getVoiceWorkerConfig(): { url: string; token: string | null } | 
   if (typeof window !== "undefined") {
     throw new Error("Voice worker configuration cannot be accessed in browser code.");
   }
-  const url = process.env.VOICE_WORKER_URL?.trim();
-  if (!isValidHttpUrl(url)) {
-    return null;
+  const voiceUrl = process.env.VOICE_WORKER_URL?.trim();
+  if (isValidHttpUrl(voiceUrl)) {
+    const token = process.env.VOICE_WORKER_TOKEN?.trim() || null;
+    return { url: voiceUrl.replace(/\/+$/, ""), token };
   }
-  const token = process.env.VOICE_WORKER_TOKEN?.trim() || null;
-  return { url: url.replace(/\/+$/, ""), token };
+
+  // Fallback seamlessly to the unified Cloud Run TTS + Render worker if configured
+  const cloudRunUrl = process.env.CLOUD_RUN_RENDER_URL?.trim();
+  const cloudRunSecret = process.env.CLOUD_RUN_API_SECRET?.trim();
+  if (
+    isValidHttpUrl(cloudRunUrl) &&
+    !cloudRunUrl.includes("your-render-worker") &&
+    cloudRunSecret &&
+    !cloudRunSecret.includes("your-render-worker") &&
+    !isPlaceholder(cloudRunSecret)
+  ) {
+    return { url: cloudRunUrl.replace(/\/+$/, ""), token: cloudRunSecret };
+  }
+
+  return null;
 }
 
 export function getPublicSiteUrl(): string {
