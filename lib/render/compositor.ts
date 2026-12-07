@@ -83,8 +83,8 @@ function buildSmartCropFilter(options: {
 }): string {
   const { scene, targetDurSec, fps, categoryFilter, sceneIndex, category, transitionKind } = options;
   const { asset } = scene;
-  const W = DEFAULT_RENDER_PROFILE.width;
-  const H = DEFAULT_RENDER_PROFILE.height;
+  const W = 720;
+  const H = 1280;
   const D = Math.max(1.2, targetDurSec);
   const totalFrames = Math.max(15, Math.ceil(D * fps));
   const motion = selectMotionPresetForScene({
@@ -165,11 +165,11 @@ async function detectLeadingBlackIntroSeconds(
       [
         "-hide_banner",
         "-t",
-        "4",
+        "2.5",
         "-i",
         srcPath,
         "-vf",
-        "blackdetect=d=0.35:pix_th=0.08",
+        "scale=160:-2:flags=fast_bilinear,blackdetect=d=0.35:pix_th=0.08",
         "-f",
         "null",
         "-",
@@ -178,7 +178,7 @@ async function detectLeadingBlackIntroSeconds(
     );
     const match = stderr.match(/black_start:\s*0(?:\.0+)?\s+black_end:\s*([\d.]+)/);
     const endSec = match ? Number(match[1]) : 0;
-    return Number.isFinite(endSec) && endSec >= 0.35 ? Math.min(3.5, endSec + 0.08) : 0;
+    return Number.isFinite(endSec) && endSec >= 0.35 ? Math.min(2.4, endSec + 0.08) : 0;
   } catch {
     return 0;
   }
@@ -245,9 +245,9 @@ async function prepareSceneClipMp4(options: {
     "-c:v",
     "libx264",
     "-preset",
-    "veryfast",
+    "ultrafast",
     "-crf",
-    "17",
+    "16",
     "-pix_fmt",
     "yuv420p",
     "-r",
@@ -519,44 +519,53 @@ export async function executeVideoRenderPipeline(options: {
     const detectedCategoryLabel = bundle.manifest.detectedCategory || bundle.manifest.category;
     const categoryFilter = resolveCategoryColorFilter(detectedCategoryLabel);
 
-    const preparedScenePaths: string[] = [];
-    for (let i = 0; i < localSceneSources.length; i++) {
-      const item = localSceneSources[i]!;
-      if (await options.isCancelled?.()) {
-        throw new RenderPipelineError("JOB_CANCELLED", "Render job cancelled by user.");
-      }
+    const preparedScenePaths: string[] = new Array(localSceneSources.length);
+    const prepQueue = localSceneSources.map((item, i) => ({ item, i }));
+    const prepConcurrency = Math.min(2, prepQueue.length);
 
-      const prevScene = i > 0 ? localSceneSources[i - 1]!.scene : null;
-      const entryTransition =
-        i === 0
-          ? { kind: "cut" as const, durationSec: 0 }
-          : selectTransitionForScene({
-              sceneIndex: i - 1,
-              transitionSuggestion: prevScene?.transitionSuggestion,
-              hasWhooshAtBoundary: bundle.manifest.sfxCues.some(
-                (c) => prevScene && Math.abs(c.startSeconds - prevScene.endSeconds) <= 0.45
-              ),
-              category: detectedCategoryLabel,
-            });
+    await Promise.all(
+      Array.from({ length: prepConcurrency }, async () => {
+        while (prepQueue.length > 0) {
+          const entry = prepQueue.shift();
+          if (!entry) break;
+          const { item, i } = entry;
+          if (await options.isCancelled?.()) {
+            throw new RenderPipelineError("JOB_CANCELLED", "Render job cancelled by user.");
+          }
 
-      const tailBufferSec = i === localSceneSources.length - 1 ? 0.35 : 0.0;
-      const targetDur = Number((item.scene.durationSeconds + tailBufferSec).toFixed(3));
-      const outClip = safeResolveWorkspacePath(tmpDir, `prep-scene-${item.scene.sceneNumber}.mp4`);
-      await prepareSceneClipMp4({
-        ffmpegBin,
-        srcPath: item.rawPath,
-        destPath: outClip,
-        scene: item.scene,
-        targetDurationSeconds: targetDur,
-        categoryFilter,
-        sceneIndex: i,
-        category: detectedCategoryLabel,
-        transitionKind: entryTransition.kind,
-      });
-      preparedScenePaths.push(outClip);
-      // Free /tmp disk immediately after each raw source is normalized
-      await fsp.rm(item.rawPath, { force: true }).catch(() => {});
-    }
+          const prevScene = i > 0 ? localSceneSources[i - 1]!.scene : null;
+          const entryTransition =
+            i === 0
+              ? { kind: "cut" as const, durationSec: 0 }
+              : selectTransitionForScene({
+                  sceneIndex: i - 1,
+                  transitionSuggestion: prevScene?.transitionSuggestion,
+                  hasWhooshAtBoundary: bundle.manifest.sfxCues.some(
+                    (c) => prevScene && Math.abs(c.startSeconds - prevScene.endSeconds) <= 0.45
+                  ),
+                  category: detectedCategoryLabel,
+                });
+
+          const tailBufferSec = i === localSceneSources.length - 1 ? 0.35 : 0.0;
+          const targetDur = Number((item.scene.durationSeconds + tailBufferSec).toFixed(3));
+          const outClip = safeResolveWorkspacePath(tmpDir, `prep-scene-${item.scene.sceneNumber}.mp4`);
+          await prepareSceneClipMp4({
+            ffmpegBin,
+            srcPath: item.rawPath,
+            destPath: outClip,
+            scene: item.scene,
+            targetDurationSeconds: targetDur,
+            categoryFilter,
+            sceneIndex: i,
+            category: detectedCategoryLabel,
+            transitionKind: entryTransition.kind,
+          });
+          preparedScenePaths[i] = outClip;
+          // Free /tmp disk immediately after each raw source is normalized
+          await fsp.rm(item.rawPath, { force: true }).catch(() => {});
+        }
+      })
+    );
 
     // Stream-copy concat demuxer keeps peak RAM < 100 MB (critical on 2 GB serverless containers)
     const stitchedVideoPath = safeResolveWorkspacePath(tmpDir, "stitched-scenes.mp4");
@@ -684,7 +693,7 @@ export async function executeVideoRenderPipeline(options: {
       "-i",
       preparedAudioWav,
       "-filter_complex",
-      `[0:v][1:v]overlay=x=0:y=${overlayResult.bandTopPx}:eof_action=pass[v_final]`,
+      `[0:v]scale=${DEFAULT_RENDER_PROFILE.width}:${DEFAULT_RENDER_PROFILE.height}:flags=bicubic,setsar=1[v_up];[v_up][1:v]overlay=x=0:y=${overlayResult.bandTopPx}:eof_action=pass[v_final]`,
       "-map",
       "[v_final]",
       "-map",
@@ -694,7 +703,7 @@ export async function executeVideoRenderPipeline(options: {
       "-c:v",
       encoderInfo.encoder,
       ...(encoderInfo.encoder === "libx264"
-        ? ["-preset", "fast", "-crf", String(DEFAULT_RENDER_PROFILE.crf), "-profile:v", "high", "-level:v", "4.1", "-threads", "2"]
+        ? ["-preset", "superfast", "-crf", String(DEFAULT_RENDER_PROFILE.crf), "-profile:v", "high", "-level:v", "4.1"]
         : ["-b:v", "5500k"]),
       "-maxrate",
       DEFAULT_RENDER_PROFILE.maxBitrate,

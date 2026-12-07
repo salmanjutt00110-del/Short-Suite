@@ -203,9 +203,9 @@ export function generateAutoSfxCues(options: {
   minSpacingSeconds?: number;
   defaultVolume?: number;
 }): GeneratedSfxCue[] {
-  const maxCues = options.maxCues ?? 10;
-  const minSpacing = options.minSpacingSeconds ?? 1.45;
-  const baseVol = clamp(options.defaultVolume ?? 0.56, 0.25, 0.85);
+  const maxCues = options.maxCues ?? 12;
+  const minSpacing = options.minSpacingSeconds ?? 1.3;
+  const baseVol = clamp(options.defaultVolume ?? 0.68, 0.3, 0.9);
   const totalDur = Math.max(1, options.totalDurationSeconds);
   const speechIntervals = extractSpeechIntervals(options.wordTimings);
   const sortedScenes = [...options.scenes].sort((a, b) => a.scene_number - b.scene_number);

@@ -2,7 +2,10 @@ import { NextResponse, type NextRequest } from "next/server";
 import { requireApiAuth } from "@/lib/auth/session";
 import { isValidUuid } from "@/lib/auth/validation";
 import { computeDaysRemaining, isExportExpired } from "@/lib/render/retention";
+import { tryCreateAdminSupabaseClient } from "@/lib/supabase/admin";
 import type { VideoRenderRow } from "@/types/database";
+
+const STALE_RENDER_WINDOW_MS = 340_000;
 
 export async function GET(
   request: NextRequest,
@@ -30,7 +33,57 @@ export async function GET(
     return NextResponse.json({ error: "Render job not found." }, { status: 404 });
   }
 
-  const render = renderData as VideoRenderRow;
+  let render = renderData as VideoRenderRow;
+
+  // Recover orphaned serverless renders that hit platform timeout without terminal state
+  const isRenderActive = !["completed", "failed", "cancelled", "expired"].includes(render.status);
+  const lastActivityMs = new Date(render.updated_at ?? render.started_at ?? render.created_at).getTime();
+  if (isRenderActive && Number.isFinite(lastActivityMs) && Date.now() - lastActivityMs > STALE_RENDER_WINDOW_MS) {
+    const recoveryMsg = "Render exceeded execution window before completion — click Render to retry cleanly.";
+    const admin = tryCreateAdminSupabaseClient();
+    if (admin) {
+      await Promise.all([
+        admin
+          .from("video_renders")
+          .update({
+            status: "failed",
+            verification_status: "failed",
+            error_code: "FFMPEG_TIMEOUT",
+            safe_error_message: recoveryMsg,
+            completed_at: new Date().toISOString(),
+          })
+          .eq("id", render.id)
+          .eq("user_id", auth.user.id),
+        admin
+          .from("generation_jobs")
+          .update({
+            status: "failed",
+            current_step: "Failed (FFMPEG_TIMEOUT)",
+            error_message: recoveryMsg,
+            completed_at: new Date().toISOString(),
+          })
+          .eq("id", render.render_job_id)
+          .eq("user_id", auth.user.id),
+      ]);
+    } else {
+      await auth.supabase.rpc("render_job_fail_secure", {
+        p_render_id: render.id,
+        p_job_id: render.render_job_id,
+        p_video_id: render.video_id,
+        p_status: "failed",
+        p_error_code: "FFMPEG_TIMEOUT",
+        p_safe_error_message: recoveryMsg,
+      });
+    }
+    render = {
+      ...render,
+      status: "failed",
+      verification_status: "failed",
+      error_code: "FFMPEG_TIMEOUT",
+      safe_error_message: recoveryMsg,
+    };
+  }
+
   const { data: jobRow } = await auth.supabase
     .from("generation_jobs")
     .select("id, status, progress, current_step, error_message, started_at, completed_at")

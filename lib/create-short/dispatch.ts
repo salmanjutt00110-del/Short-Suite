@@ -206,7 +206,7 @@ export async function enqueueCreateShortProductionJob(options: {
           started_at: latestRender.started_at,
           created_at: latestRender.created_at,
         },
-        12 * 60_000
+        340_000
       );
 
     if (!renderStale) {

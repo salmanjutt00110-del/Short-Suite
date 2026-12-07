@@ -640,11 +640,54 @@ export async function createAndDispatchRenderJob(options: {
     .maybeSingle();
 
   if (existingActive) {
-    return {
-      created: false,
-      render: existingActive as VideoRenderRow,
-      queueMode: getCloudRunWorkerConfig() ? "cloud_run" : "local_ffmpeg",
-    };
+    const row = existingActive as VideoRenderRow;
+    const refIso = row.locked_at ?? row.updated_at ?? row.started_at ?? row.created_at;
+    const refMs = refIso ? new Date(refIso).getTime() : 0;
+    const stale = refMs > 0 && Date.now() - refMs > 340_000;
+
+    if (!stale) {
+      return {
+        created: false,
+        render: row,
+        queueMode: getCloudRunWorkerConfig() ? "cloud_run" : "local_ffmpeg",
+      };
+    }
+
+    const recoveryMsg = "Previous render timed out before completion — starting fresh render.";
+    if (isAdmin) {
+      await Promise.all([
+        client
+          .from("video_renders")
+          .update({
+            status: "failed",
+            verification_status: "failed",
+            error_code: "FFMPEG_TIMEOUT",
+            safe_error_message: recoveryMsg,
+            completed_at: new Date().toISOString(),
+          })
+          .eq("id", row.id)
+          .eq("user_id", options.userId),
+        client
+          .from("generation_jobs")
+          .update({
+            status: "failed",
+            current_step: "Recovered timed-out render",
+            error_message: recoveryMsg,
+            completed_at: new Date().toISOString(),
+          })
+          .eq("id", row.render_job_id)
+          .eq("user_id", options.userId),
+      ]);
+    } else {
+      await client.rpc("render_job_fail_secure", {
+        p_render_id: row.id,
+        p_job_id: row.render_job_id,
+        p_video_id: bundle.video.id,
+        p_status: "failed",
+        p_error_code: "FFMPEG_TIMEOUT",
+        p_safe_error_message: recoveryMsg,
+      });
+    }
   }
 
   const normalizedKey =
